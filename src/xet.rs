@@ -187,12 +187,10 @@ impl DownloadStreamOps for DownloadStreamWrapper {
 /// A chunk cache whose operations end within `timeout`: a get that takes
 /// longer is a miss, a put that takes longer is skipped.
 ///
-/// xet-core's `DiskCache::put` can deadlock on its own state lock: when the
-/// item it finds for the range is stale (its file is gone or does not match),
-/// it takes the write lock to remove it while it still holds the read lock.
-/// Every later get then waits behind that write lock, and so does every fetch
-/// that reads through the cache, without end. Dropping the stuck put releases
-/// its read lock.
+/// A cache operation is local disk I/O, so one that does not end points at a
+/// bug in the cache, such as the self-deadlock of `DiskCache::put` fixed in
+/// huggingface/xet-core#1104. Every fetch reads through the cache, so a stuck
+/// operation would stall every read of the mount.
 pub struct BoundedChunkCache {
     pub inner: Arc<dyn ChunkCache>,
     pub timeout: Duration,
@@ -437,11 +435,11 @@ mod tests {
         }
     }
 
-    /// A put over a cached item whose file is gone deadlocks xet-core's disk
-    /// cache, and every get after it waits behind it. Bounded, the put ends,
-    /// the stale item is dropped, and the cache serves again.
+    /// A put over a cached item whose file is gone used to deadlock xet-core's
+    /// disk cache (huggingface/xet-core#1104), and every get after it waited
+    /// behind it. It ends now, and the cache serves again.
     #[tokio::test]
-    async fn a_stuck_disk_cache_put_does_not_block_later_gets() {
+    async fn a_put_over_a_stale_disk_cache_item_does_not_block_later_gets() {
         let dir = tempfile::tempdir().unwrap();
         let config = CacheConfig {
             cache_directory: dir.path().to_path_buf(),
@@ -449,7 +447,7 @@ mod tests {
         };
         let disk = get_cache(&XetConfig::new(), &config).unwrap();
         let cache = BoundedChunkCache {
-            inner: disk.clone(),
+            inner: disk,
             timeout: Duration::from_millis(500),
         };
         let key = Key {
@@ -460,28 +458,14 @@ mod tests {
         cache.put(&key, &range, OFFSETS, DATA).await.unwrap();
         remove_files(dir.path());
 
-        let stuck = {
-            let (disk, key) = (disk.clone(), key.clone());
-            tokio::spawn(async move { disk.put(&key, &range, OFFSETS, DATA).await })
-        };
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            !stuck.is_finished(),
-            "xet-core's DiskCache no longer deadlocks: drop BoundedChunkCache"
-        );
-        let other = ChunkRange::new(5, 6);
-        let unbounded = tokio::time::timeout(Duration::from_secs(1), disk.get(&key, &other)).await;
-        assert!(unbounded.is_err(), "a get behind the stuck put waits");
-        stuck.abort();
-        let _ = stuck.await;
-
-        // The same put, bounded: it ends after the timeout and drops the
-        // stale item, so the next put of the range stores it at once.
-        cache.put(&key, &range, OFFSETS, DATA).await.unwrap();
-        assert!(cache.get(&key, &other).await.unwrap().is_none());
         let started = std::time::Instant::now();
         cache.put(&key, &range, OFFSETS, DATA).await.unwrap();
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the put over the stale item reached the bound: xet-core's DiskCache deadlocks again"
+        );
+        let other = ChunkRange::new(5, 6);
+        assert!(cache.get(&key, &other).await.unwrap().is_none());
         let hit = cache.get(&key, &range).await.unwrap().expect("the cache serves again");
         assert_eq!(hit.data, DATA);
     }
