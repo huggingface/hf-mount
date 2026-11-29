@@ -9,7 +9,7 @@ use clap::Parser;
 use tracing::{info, warn};
 use xet_data::processing::configurations::TranslatorConfig;
 use xet_data::processing::data_client::default_config;
-use xet_data::processing::{CacheConfig, FileDownloadSession, create_remote_client, get_cache};
+use xet_data::processing::{CacheConfig, ChunkCache, FileDownloadSession, create_remote_client, get_cache};
 use xet_runtime::core::XetContext;
 
 use crate::cached_xet_client::CachedXetClient;
@@ -18,7 +18,7 @@ use crate::hub_api::{HubApiClient, HubTokenRefresher, SourceKind, parse_repo_id,
 use crate::overlay::OverlayBacking;
 use crate::virtual_fs::{VfsConfig, VirtualFs};
 use crate::window_plans::{WindowPlans, WindowPlansMode};
-use crate::xet::{StagingDir, XetSessions};
+use crate::xet::{BoundedChunkCache, CHUNK_CACHE_TIMEOUT, StagingDir, XetSessions};
 
 /// Name hf-mount registers its FUSE mounts under (fuser `FSName`, i.e. the
 /// mount source; the CSI helper uses it as the `fuse.<subtype>`). The
@@ -596,7 +596,8 @@ pub fn build_with_runtime(
             cache_directory: xorbs_dir,
             cache_size: options.cache_size,
         };
-        Some(get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache"))
+        let cache = get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache");
+        Some(BoundedChunkCache::new(cache, CHUNK_CACHE_TIMEOUT) as Arc<dyn ChunkCache>)
     };
 
     let raw_client = runtime
