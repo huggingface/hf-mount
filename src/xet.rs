@@ -184,9 +184,6 @@ impl DownloadStreamOps for DownloadStreamWrapper {
 
 // ── BoundedChunkCache ─────────────────────────────────────────────────
 
-/// Longest a chunk cache operation may take before it is dropped.
-pub const CHUNK_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// A chunk cache whose operations end within `timeout`: a get that takes
 /// longer is a miss, a put that takes longer is skipped.
 ///
@@ -197,28 +194,23 @@ pub const CHUNK_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
 /// that reads through the cache, without end. Dropping the stuck put releases
 /// its read lock.
 pub struct BoundedChunkCache {
-    inner: Arc<dyn ChunkCache>,
-    timeout: Duration,
-}
-
-impl BoundedChunkCache {
-    pub fn new(inner: Arc<dyn ChunkCache>, timeout: Duration) -> Arc<Self> {
-        Arc::new(Self { inner, timeout })
-    }
+    pub inner: Arc<dyn ChunkCache>,
+    pub timeout: Duration,
 }
 
 #[async_trait::async_trait]
 impl ChunkCache for BoundedChunkCache {
     async fn get(&self, key: &Key, range: &ChunkRange) -> std::result::Result<Option<CacheRange>, ChunkCacheError> {
-        tokio::time::timeout(self.timeout, self.inner.get(key, range))
-            .await
-            .unwrap_or_else(|_| {
+        match tokio::time::timeout(self.timeout, self.inner.get(key, range)).await {
+            Ok(result) => result,
+            Err(_) => {
                 warn!(
                     "chunk cache: get of {key} {range} took over {:?}, reading from CAS",
                     self.timeout
                 );
                 Ok(None)
-            })
+            }
+        }
     }
 
     async fn put(
@@ -228,19 +220,20 @@ impl ChunkCache for BoundedChunkCache {
         chunk_byte_indices: &[u32],
         data: &[u8],
     ) -> std::result::Result<(), ChunkCacheError> {
-        if let Ok(result) =
-            tokio::time::timeout(self.timeout, self.inner.put(key, range, chunk_byte_indices, data)).await
-        {
-            return result;
+        match tokio::time::timeout(self.timeout, self.inner.put(key, range, chunk_byte_indices, data)).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn!(
+                    "chunk cache: put of {key} {range} took over {:?}, dropped",
+                    self.timeout
+                );
+                // `DiskCache::get` drops its read lock before it removes an
+                // item whose file is missing or corrupt: it clears the stale
+                // item, so the next put of the range does not stall on it.
+                let _ = self.get(key, range).await;
+                Ok(())
+            }
         }
-        warn!(
-            "chunk cache: put of {key} {range} took over {:?}, dropped",
-            self.timeout
-        );
-        // A get drops the stale item it finds for the range, so the next put
-        // of the range does not stall on it again.
-        let _ = self.get(key, range).await;
-        Ok(())
     }
 }
 
@@ -425,20 +418,13 @@ impl StreamingWriterOps for StreamingWriter {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use xet_data::processing::{CacheConfig, get_cache};
     use xet_runtime::config::XetConfig;
 
     use super::*;
 
-    fn disk_cache(dir: &Path) -> Arc<dyn ChunkCache> {
-        let config = CacheConfig {
-            cache_directory: dir.to_path_buf(),
-            cache_size: 1 << 30,
-        };
-        get_cache(&XetConfig::new(), &config).unwrap()
-    }
+    const OFFSETS: &[u32] = &[0, 4, 8];
+    const DATA: &[u8] = b"abcdefgh";
 
     fn remove_files(dir: &Path) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -457,19 +443,26 @@ mod tests {
     #[tokio::test]
     async fn a_stuck_disk_cache_put_does_not_block_later_gets() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = disk_cache(dir.path());
-        let cache = BoundedChunkCache::new(disk.clone(), Duration::from_millis(500));
+        let config = CacheConfig {
+            cache_directory: dir.path().to_path_buf(),
+            cache_size: 1 << 30,
+        };
+        let disk = get_cache(&XetConfig::new(), &config).unwrap();
+        let cache = BoundedChunkCache {
+            inner: disk.clone(),
+            timeout: Duration::from_millis(500),
+        };
         let key = Key {
             prefix: "default".into(),
             hash: MerkleHash::default(),
         };
         let range = ChunkRange::new(0, 2);
-        cache.put(&key, &range, &[0, 4, 8], b"abcdefgh").await.unwrap();
+        cache.put(&key, &range, OFFSETS, DATA).await.unwrap();
         remove_files(dir.path());
 
         let stuck = {
             let (disk, key) = (disk.clone(), key.clone());
-            tokio::spawn(async move { disk.put(&key, &range, &[0, 4, 8], b"abcdefgh").await })
+            tokio::spawn(async move { disk.put(&key, &range, OFFSETS, DATA).await })
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
@@ -484,12 +477,12 @@ mod tests {
 
         // The same put, bounded: it ends after the timeout and drops the
         // stale item, so the next put of the range stores it at once.
-        cache.put(&key, &range, &[0, 4, 8], b"abcdefgh").await.unwrap();
+        cache.put(&key, &range, OFFSETS, DATA).await.unwrap();
         assert!(cache.get(&key, &other).await.unwrap().is_none());
         let started = std::time::Instant::now();
-        cache.put(&key, &range, &[0, 4, 8], b"abcdefgh").await.unwrap();
+        cache.put(&key, &range, OFFSETS, DATA).await.unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
         let hit = cache.get(&key, &range).await.unwrap().expect("the cache serves again");
-        assert_eq!(hit.data, b"abcdefgh");
+        assert_eq!(hit.data, DATA);
     }
 }

@@ -18,7 +18,7 @@ use crate::hub_api::{HubApiClient, HubTokenRefresher, SourceKind, parse_repo_id,
 use crate::overlay::OverlayBacking;
 use crate::virtual_fs::{VfsConfig, VirtualFs};
 use crate::window_plans::{WindowPlans, WindowPlansMode};
-use crate::xet::{BoundedChunkCache, CHUNK_CACHE_TIMEOUT, StagingDir, XetSessions};
+use crate::xet::{BoundedChunkCache, StagingDir, XetSessions};
 
 /// Name hf-mount registers its FUSE mounts under (fuser `FSName`, i.e. the
 /// mount source; the CSI helper uses it as the `fuse.<subtype>`). The
@@ -586,7 +586,7 @@ pub fn build_with_runtime(
         None
     };
 
-    let xorb_cache = if options.no_disk_cache || file_cache.is_some() {
+    let xorb_cache: Option<Arc<dyn ChunkCache>> = if options.no_disk_cache || file_cache.is_some() {
         None
     } else {
         let xorbs_dir = options.cache_dir.join("xorbs");
@@ -596,8 +596,11 @@ pub fn build_with_runtime(
             cache_directory: xorbs_dir,
             cache_size: options.cache_size,
         };
-        let cache = get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache");
-        Some(BoundedChunkCache::new(cache, CHUNK_CACHE_TIMEOUT) as Arc<dyn ChunkCache>)
+        Some(Arc::new(BoundedChunkCache {
+            inner: get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache"),
+            // Local disk I/O: far above its usual time, well below the fetch timeout.
+            timeout: Duration::from_secs(10),
+        }))
     };
 
     let raw_client = runtime
