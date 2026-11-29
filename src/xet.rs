@@ -357,3 +357,60 @@ impl StreamingWriterOps for StreamingWriter {
         self.bytes_written == 0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use xet_client::cas_types::{ChunkRange, Key};
+    use xet_data::processing::{CacheConfig, get_cache};
+    use xet_runtime::config::XetConfig;
+
+    use super::*;
+
+    const OFFSETS: &[u32] = &[0, 4, 8];
+    const DATA: &[u8] = b"abcdefgh";
+
+    fn remove_files(dir: &Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                remove_files(&path);
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    /// A put over a cached item whose file is gone used to deadlock xet-core's
+    /// disk cache (huggingface/xet-core#1104), and every get after it waited
+    /// behind it, so every read of the mount stalled.
+    #[tokio::test]
+    async fn a_put_over_a_stale_disk_cache_item_does_not_block_later_gets() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CacheConfig {
+            cache_directory: dir.path().to_path_buf(),
+            cache_size: 1 << 30,
+        };
+        let cache = get_cache(&XetConfig::new(), &config).unwrap();
+        let key = Key {
+            prefix: "default".into(),
+            hash: MerkleHash::default(),
+        };
+        let range = ChunkRange::new(0, 2);
+        cache.put(&key, &range, OFFSETS, DATA).await.unwrap();
+        remove_files(dir.path());
+
+        tokio::time::timeout(Duration::from_secs(5), cache.put(&key, &range, OFFSETS, DATA))
+            .await
+            .expect("the put over the stale item deadlocked")
+            .unwrap();
+        let other = ChunkRange::new(5, 6);
+        let miss = tokio::time::timeout(Duration::from_secs(5), cache.get(&key, &other))
+            .await
+            .expect("a get after the put deadlocked");
+        assert!(miss.unwrap().is_none());
+        let hit = cache.get(&key, &range).await.unwrap().expect("the cache serves again");
+        assert_eq!(hit.data, DATA);
+    }
+}
