@@ -1,14 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use bytes::Bytes;
-use tracing::warn;
 use xet_client::cas_client::Client;
-use xet_client::cas_types::{ChunkRange, FileRange, Key};
-use xet_client::chunk_cache::error::ChunkCacheError;
-use xet_client::chunk_cache::{CacheRange, ChunkCache};
+use xet_client::cas_types::FileRange;
+use xet_client::chunk_cache::ChunkCache;
 use xet_core_structures::merklehash::MerkleHash;
 use xet_data::file_reconstruction::{DownloadStream, FileReconstructor};
 use xet_data::processing::configurations::TranslatorConfig;
@@ -179,59 +176,6 @@ struct DownloadStreamWrapper(DownloadStream);
 impl DownloadStreamOps for DownloadStreamWrapper {
     async fn next(&mut self) -> Result<Option<Bytes>> {
         Ok(self.0.next().await?)
-    }
-}
-
-// ── BoundedChunkCache ─────────────────────────────────────────────────
-
-/// A chunk cache whose operations end within `timeout`: a get that takes
-/// longer is a miss, a put that takes longer is skipped.
-///
-/// A cache operation is local disk I/O, so one that does not end points at a
-/// bug in the cache, such as the self-deadlock of `DiskCache::put` fixed in
-/// huggingface/xet-core#1104. Every fetch reads through the cache, so a stuck
-/// operation would stall every read of the mount.
-pub struct BoundedChunkCache {
-    pub inner: Arc<dyn ChunkCache>,
-    pub timeout: Duration,
-}
-
-#[async_trait::async_trait]
-impl ChunkCache for BoundedChunkCache {
-    async fn get(&self, key: &Key, range: &ChunkRange) -> std::result::Result<Option<CacheRange>, ChunkCacheError> {
-        match tokio::time::timeout(self.timeout, self.inner.get(key, range)).await {
-            Ok(result) => result,
-            Err(_) => {
-                warn!(
-                    "chunk cache: get of {key} {range} took over {:?}, reading from CAS",
-                    self.timeout
-                );
-                Ok(None)
-            }
-        }
-    }
-
-    async fn put(
-        &self,
-        key: &Key,
-        range: &ChunkRange,
-        chunk_byte_indices: &[u32],
-        data: &[u8],
-    ) -> std::result::Result<(), ChunkCacheError> {
-        match tokio::time::timeout(self.timeout, self.inner.put(key, range, chunk_byte_indices, data)).await {
-            Ok(result) => result,
-            Err(_) => {
-                warn!(
-                    "chunk cache: put of {key} {range} took over {:?}, dropped",
-                    self.timeout
-                );
-                // `DiskCache::get` drops its read lock before it removes an
-                // item whose file is missing or corrupt: it clears the stale
-                // item, so the next put of the range does not stall on it.
-                let _ = self.get(key, range).await;
-                Ok(())
-            }
-        }
     }
 }
 
@@ -416,6 +360,9 @@ impl StreamingWriterOps for StreamingWriter {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use xet_client::cas_types::{ChunkRange, Key};
     use xet_data::processing::{CacheConfig, get_cache};
     use xet_runtime::config::XetConfig;
 
@@ -437,7 +384,7 @@ mod tests {
 
     /// A put over a cached item whose file is gone used to deadlock xet-core's
     /// disk cache (huggingface/xet-core#1104), and every get after it waited
-    /// behind it. It ends now, and the cache serves again.
+    /// behind it, so every read of the mount stalled.
     #[tokio::test]
     async fn a_put_over_a_stale_disk_cache_item_does_not_block_later_gets() {
         let dir = tempfile::tempdir().unwrap();
@@ -445,11 +392,7 @@ mod tests {
             cache_directory: dir.path().to_path_buf(),
             cache_size: 1 << 30,
         };
-        let disk = get_cache(&XetConfig::new(), &config).unwrap();
-        let cache = BoundedChunkCache {
-            inner: disk,
-            timeout: Duration::from_millis(500),
-        };
+        let cache = get_cache(&XetConfig::new(), &config).unwrap();
         let key = Key {
             prefix: "default".into(),
             hash: MerkleHash::default(),
@@ -458,14 +401,15 @@ mod tests {
         cache.put(&key, &range, OFFSETS, DATA).await.unwrap();
         remove_files(dir.path());
 
-        let started = std::time::Instant::now();
-        cache.put(&key, &range, OFFSETS, DATA).await.unwrap();
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "the put over the stale item reached the bound: xet-core's DiskCache deadlocks again"
-        );
+        tokio::time::timeout(Duration::from_secs(5), cache.put(&key, &range, OFFSETS, DATA))
+            .await
+            .expect("the put over the stale item deadlocked")
+            .unwrap();
         let other = ChunkRange::new(5, 6);
-        assert!(cache.get(&key, &other).await.unwrap().is_none());
+        let miss = tokio::time::timeout(Duration::from_secs(5), cache.get(&key, &other))
+            .await
+            .expect("a get after the put deadlocked");
+        assert!(miss.unwrap().is_none());
         let hit = cache.get(&key, &range).await.unwrap().expect("the cache serves again");
         assert_eq!(hit.data, DATA);
     }
