@@ -316,13 +316,6 @@ pub struct MountOptions {
     /// Writes are never pushed to remote.
     #[arg(long, default_value_t = false)]
     pub overlay: bool,
-
-    /// Serve local disk cache counters (hits, misses, bytes) in the
-    /// Prometheus text format on `http://<addr>/metrics`, e.g.
-    /// `127.0.0.1:9100`. Off by default. Mounts of one process (the
-    /// sidecar) share the first address given.
-    #[arg(long)]
-    pub metrics_addr: Option<std::net::SocketAddr>,
 }
 
 /// CLI args for the foreground FUSE/NFS binaries.
@@ -334,6 +327,12 @@ pub struct Args {
 
     #[command(flatten)]
     pub options: MountOptions,
+
+    /// Serve local disk cache counters (hits, misses, bytes) in the
+    /// Prometheus text format on `http://<addr>/metrics`, e.g.
+    /// `127.0.0.1:9100`. Off by default.
+    #[arg(long)]
+    pub metrics_addr: Option<std::net::SocketAddr>,
 }
 
 /// Everything needed to run a mount backend (FUSE or NFS).
@@ -609,12 +608,6 @@ pub fn build_with_runtime(
         Some(CountingChunkCache::new(cache, &metrics::CHUNK_CACHE) as Arc<dyn ChunkCache>)
     };
 
-    if let Some(addr) = options.metrics_addr {
-        runtime
-            .block_on(metrics::start(addr))
-            .unwrap_or_else(|e| panic!("Failed to serve metrics on {addr}: {e}"));
-    }
-
     let raw_client = runtime
         .block_on(create_remote_client(
             &cas_config,
@@ -807,7 +800,20 @@ pub fn setup(is_nfs: bool) -> MountSetup {
     raise_fd_limit();
     let args = Args::parse();
     init_tracing(false);
-    build(args.source, args.options, is_nfs)
+    let setup = build(args.source, args.options, is_nfs);
+    if let Some(addr) = args.metrics_addr {
+        start_metrics(&setup.runtime, addr);
+    }
+    setup
+}
+
+/// Serve the cache counters on `addr`, or exit: a mount asked to expose
+/// metrics must not run silently without them.
+pub fn start_metrics(runtime: &tokio::runtime::Handle, addr: std::net::SocketAddr) {
+    if let Err(e) = runtime.block_on(metrics::start(addr)) {
+        tracing::error!("Failed to serve metrics on {addr}: {e}");
+        std::process::exit(1);
+    }
 }
 
 /// Try to raise the soft file descriptor limit to avoid "Too many open files"

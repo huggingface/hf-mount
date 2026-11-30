@@ -462,29 +462,11 @@ mod tests {
     async fn hits_and_misses_are_counted() {
         let dir = tempfile::tempdir().unwrap();
         let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
-        let stats = &metrics::FILE_CACHE;
-        let snapshot = || {
-            let text = metrics::render(&[("file", stats)]);
-            let value = |name: &str| -> u64 {
-                let prefix = format!("{name}{{cache=\"file\"}} ");
-                text.lines()
-                    .find_map(|l| l.strip_prefix(&prefix))
-                    .unwrap()
-                    .parse()
-                    .unwrap()
-            };
-            [
-                value("hf_mount_cache_hits_total"),
-                value("hf_mount_cache_misses_total"),
-                value("hf_mount_cache_hit_bytes_total"),
-                value("hf_mount_cache_miss_bytes_total"),
-            ]
-        };
-        let before = snapshot();
+        let before = metrics::FILE_CACHE.snapshot();
         assert!(cache.try_open("counted00").await.is_none());
         populate_with(&cache, "counted00", vec![b'c'; 42]).await;
         cache.try_open("counted00").await.unwrap();
-        let after = snapshot();
+        let after = metrics::FILE_CACHE.snapshot();
         // The counters are process-wide and other tests run in parallel.
         assert!(after[0] > before[0]);
         assert!(after[1] > before[1]);

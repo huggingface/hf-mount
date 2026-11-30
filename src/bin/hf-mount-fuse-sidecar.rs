@@ -20,7 +20,9 @@ use clap::Parser;
 use tracing::{error, info, warn};
 
 use hf_mount::fuse::mount_fuse;
-use hf_mount::setup::{Args as MountArgs, build_runtime, build_with_runtime, init_tracing, raise_fd_limit};
+use hf_mount::setup::{
+    Args as MountArgs, build_runtime, build_with_runtime, init_tracing, raise_fd_limit, start_metrics,
+};
 use hf_mount::virtual_fs::VirtualFs;
 
 /// Set of running mounts, exposed to the SIGTERM handler so it can drain
@@ -65,6 +67,11 @@ struct Args {
     /// immediately once this many configs are found.
     #[arg(long)]
     expected_mounts: usize,
+
+    /// Serve the local disk cache counters of all volumes in the Prometheus
+    /// text format on `http://<addr>/metrics`. Off by default.
+    #[arg(long)]
+    metrics_addr: Option<std::net::SocketAddr>,
 }
 
 struct PendingMount {
@@ -149,6 +156,9 @@ fn main() {
     // call below borrows its handle, avoiding N full multi-threaded runtimes
     // (~4 worker threads each) for N volumes. See #96.
     let runtime = build_runtime();
+    if let Some(addr) = args.metrics_addr {
+        start_metrics(runtime.handle(), addr);
+    }
 
     let mut pending = wait_for_configs(&args.tmp_dir, args.poll_secs, args.timeout_secs, args.expected_mounts);
     if pending.is_empty() {
