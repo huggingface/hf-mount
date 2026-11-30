@@ -16,7 +16,7 @@ use xet_runtime::core::XetContext;
 use crate::cached_xet_client::CachedXetClient;
 use crate::file_cache::FileCache;
 use crate::hub_api::{HubApiClient, HubTokenRefresher, SourceKind, parse_repo_id, split_path_prefix};
-use crate::metrics::{self, CountingChunkCache};
+use crate::metrics::{self, CacheStats, CountingChunkCache};
 use crate::overlay::OverlayBacking;
 use crate::virtual_fs::{VfsConfig, VirtualFs};
 use crate::window_plans::{WindowPlans, WindowPlansMode};
@@ -605,8 +605,13 @@ pub fn build_with_runtime(
             cache_size: options.cache_size,
         };
         let cache = get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache");
-        Some(CountingChunkCache::new(cache, &metrics::CHUNK_CACHE) as Arc<dyn ChunkCache>)
+        let stats = Arc::new(CacheStats::default());
+        metrics::register(hub_client.source().to_string(), "chunk", stats.clone());
+        Some(CountingChunkCache::new(cache, stats) as Arc<dyn ChunkCache>)
     };
+    if let Some(fc) = &file_cache {
+        metrics::register(hub_client.source().to_string(), "file", fc.stats.clone());
+    }
 
     let raw_client = runtime
         .block_on(create_remote_client(
@@ -807,12 +812,11 @@ pub fn setup(is_nfs: bool) -> MountSetup {
     setup
 }
 
-/// Serve the cache counters on `addr`, or exit: a mount asked to expose
-/// metrics must not run silently without them.
+/// Serve the cache counters on `addr`. A failure is logged, not fatal: the
+/// mounts of the process keep working without metrics.
 pub fn start_metrics(runtime: &tokio::runtime::Handle, addr: std::net::SocketAddr) {
     if let Err(e) = runtime.block_on(metrics::start(addr)) {
-        tracing::error!("Failed to serve metrics on {addr}: {e}");
-        std::process::exit(1);
+        tracing::error!("Failed to serve metrics on {addr}, continuing without them: {e}");
     }
 }
 

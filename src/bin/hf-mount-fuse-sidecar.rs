@@ -69,7 +69,8 @@ struct Args {
     expected_mounts: usize,
 
     /// Serve the local disk cache counters of all volumes in the Prometheus
-    /// text format on `http://<addr>/metrics`. Off by default.
+    /// text format on `http://<addr>/metrics`, labelled by source. Off by
+    /// default.
     #[arg(long)]
     metrics_addr: Option<std::net::SocketAddr>,
 }

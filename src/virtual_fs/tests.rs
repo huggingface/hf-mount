@@ -154,6 +154,50 @@ fn streaming_write_happy_path() {
     assert_eq!(logs.len(), 1);
 }
 
+/// The whole-file cache counts the bytes reads take from it, not the size of
+/// the files it opens, and the bytes lazy reads fetch before it holds a file.
+#[test]
+fn file_cache_counts_the_bytes_read() {
+    let hub = MockHub::new();
+    let content = vec![b'f'; 4096];
+    hub.add_file("big.bin", content.len() as u64, Some("hash1"), None);
+    let xet = MockXet::new();
+    xet.add_file("hash1", &content);
+    let cache_dir = tempfile::tempdir().unwrap();
+    let file_cache = crate::file_cache::FileCache::new(cache_dir.path(), 1 << 30).unwrap();
+    let rt = new_runtime();
+    let opts = TestOpts {
+        file_cache: Some(file_cache.clone()),
+        ..TestOpts::default()
+    };
+    let vfs = make_test_vfs(hub.clone(), xet.clone(), opts, &rt);
+
+    rt.block_on(async {
+        let ino = vfs.lookup(ROOT_INODE, "big.bin").await.unwrap().ino;
+
+        // First open: a miss, read lazily from remote while the cache fills.
+        let fh = vfs.open(ino, false, false, None).await.unwrap();
+        let (data, _) = vfs.read(fh, 0, 100).await.unwrap();
+        assert_eq!(data.len(), 100);
+        vfs.release(fh).await.unwrap();
+        for _ in 0..100 {
+            if file_cache.contains("hash1").await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(file_cache.contains("hash1").await, "the background populate finished");
+
+        // Second open: a hit; only the 10 bytes read count, not the 4 KiB file.
+        let fh = vfs.open(ino, false, false, None).await.unwrap();
+        let (data, _) = vfs.read(fh, 50, 10).await.unwrap();
+        assert_eq!(data.len(), 10);
+        vfs.release(fh).await.unwrap();
+
+        assert_eq!(file_cache.stats.snapshot(), [1, 1, 10, 100]);
+    });
+}
+
 /// In streaming mode, unlink of a CLEAN file with open handles follows POSIX
 /// unlink-while-open semantics: the entry goes away immediately (remote
 /// delete included) and the open handle keeps working until release().

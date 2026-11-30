@@ -23,7 +23,7 @@ use tokio::sync::{RwLock, Semaphore, broadcast};
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
-use crate::metrics;
+use crate::metrics::CacheStats;
 
 const FILES_DIR: &str = "files";
 const TMP_DIR: &str = ".tmp";
@@ -56,6 +56,8 @@ pub struct FileCache {
     /// Monotonic counter issued on every `try_open` / insert to order LRU
     /// without taking a write lock on the hot path.
     clock: AtomicU64,
+    /// Opens served from the cache or not. The VFS counts the bytes read.
+    pub(crate) stats: Arc<CacheStats>,
 }
 
 impl FileCache {
@@ -88,6 +90,7 @@ impl FileCache {
             // Seed the clock past the largest mtime-derived tick so newly
             // assigned ticks remain monotonically newer than rediscovered ones.
             clock: AtomicU64::new(max_seen_tick.saturating_add(1)),
+            stats: Arc::default(),
         }))
     }
 
@@ -169,24 +172,23 @@ impl FileCache {
         if hash.is_empty() {
             return None;
         }
-        let size = {
+        {
             let state = self.state.read().await;
             let Some(item) = state.items.get(hash) else {
-                metrics::FILE_CACHE.miss();
+                self.stats.miss();
                 return None;
             };
             item.last_access.store(self.next_tick(), Ordering::Relaxed);
-            item.size
-        };
+        }
         match std::fs::File::open(self.item_path(hash)) {
             Ok(f) => {
-                metrics::FILE_CACHE.hit(size);
+                self.stats.hit();
                 Some(Arc::new(f))
             }
             Err(e) => {
                 warn!("file_cache: open {hash} failed ({e}); forgetting entry");
                 self.forget(hash).await;
-                metrics::FILE_CACHE.miss();
+                self.stats.miss();
                 None
             }
         }
@@ -308,7 +310,6 @@ impl FileCache {
         let actual_size = fs::metadata(&tmp_path)
             .map_err(|e| io_err(format!("stat {tmp_path:?}: {e}")))?
             .len();
-        metrics::FILE_CACHE.fetched(actual_size);
         if let Some(expected) = expected_size
             && actual_size != expected
         {
@@ -459,19 +460,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hits_and_misses_are_counted() {
+    async fn opens_count_hits_and_misses() {
         let dir = tempfile::tempdir().unwrap();
         let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
-        let before = metrics::FILE_CACHE.snapshot();
         assert!(cache.try_open("counted00").await.is_none());
         populate_with(&cache, "counted00", vec![b'c'; 42]).await;
         cache.try_open("counted00").await.unwrap();
-        let after = metrics::FILE_CACHE.snapshot();
-        // The counters are process-wide and other tests run in parallel.
-        assert!(after[0] > before[0]);
-        assert!(after[1] > before[1]);
-        assert!(after[2] >= before[2] + 42);
-        assert!(after[3] >= before[3] + 42);
+        assert_eq!(cache.stats.snapshot(), [1, 1, 0, 0]);
     }
 
     #[tokio::test]
