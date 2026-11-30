@@ -594,8 +594,8 @@ pub fn build_with_runtime(
         None
     };
 
-    let xorb_cache = if options.no_disk_cache || file_cache.is_some() {
-        None
+    let (xorb_cache, chunk_stats) = if options.no_disk_cache || file_cache.is_some() {
+        (None, None)
     } else {
         let xorbs_dir = options.cache_dir.join("xorbs");
         std::fs::create_dir_all(&xorbs_dir)
@@ -607,11 +607,15 @@ pub fn build_with_runtime(
         let cache = get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache");
         let stats = Arc::new(CacheStats::default());
         metrics::register(hub_client.source().to_string(), "chunk", stats.clone());
-        Some(CountingChunkCache::new(cache, stats) as Arc<dyn ChunkCache>)
+        (
+            Some(CountingChunkCache::new(cache, stats.clone()) as Arc<dyn ChunkCache>),
+            Some(stats),
+        )
     };
     if let Some(fc) = &file_cache {
         metrics::register(hub_client.source().to_string(), "file", fc.stats.clone());
     }
+    let uncached_stats = chunk_stats.or_else(|| file_cache.as_ref().map(|fc| fc.stats.clone()));
 
     let raw_client = runtime
         .block_on(create_remote_client(
@@ -632,6 +636,7 @@ pub fn build_with_runtime(
         cached_client,
         xorb_cache,
         window_plans,
+        uncached_stats,
     );
 
     let advanced_writes = options.advanced_writes || options.overlay || (is_nfs && !read_only);

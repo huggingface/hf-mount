@@ -155,7 +155,7 @@ fn streaming_write_happy_path() {
 }
 
 /// The whole-file cache counts the bytes reads take from it, not the size of
-/// the files it opens, and the bytes lazy reads fetch before it holds a file.
+/// the files it opens. `XetSessions` counts the miss bytes; `MockXet` does not.
 #[test]
 fn file_cache_counts_the_bytes_read() {
     let hub = MockHub::new();
@@ -194,7 +194,7 @@ fn file_cache_counts_the_bytes_read() {
         assert_eq!(data.len(), 10);
         vfs.release(fh).await.unwrap();
 
-        assert_eq!(file_cache.stats.snapshot(), [1, 1, 10, 100]);
+        assert_eq!(file_cache.stats.snapshot(), [1, 1, 10, 0]);
     });
 }
 

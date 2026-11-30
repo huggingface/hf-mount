@@ -2341,15 +2341,7 @@ impl VirtualFs {
                     Err(e) => Err(e.raw_os_error().unwrap_or(libc::EIO)),
                 }
             }
-            ReadTarget::Remote(reader) => {
-                let result = reader.read(offset, size).await;
-                // With the whole-file cache on, every lazy read is a byte
-                // the cache did not hold yet.
-                if let (Some(fc), Ok((data, _))) = (&self.file_cache, &result) {
-                    fc.stats.fetched(data.len() as u64);
-                }
-                result
-            }
+            ReadTarget::Remote(reader) => reader.read(offset, size).await,
         }
     }
 
