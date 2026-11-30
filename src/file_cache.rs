@@ -23,6 +23,7 @@ use tokio::sync::{RwLock, Semaphore, broadcast};
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
+use crate::metrics;
 
 const FILES_DIR: &str = "files";
 const TMP_DIR: &str = ".tmp";
@@ -168,16 +169,24 @@ impl FileCache {
         if hash.is_empty() {
             return None;
         }
-        {
+        let size = {
             let state = self.state.read().await;
-            let item = state.items.get(hash)?;
+            let Some(item) = state.items.get(hash) else {
+                metrics::FILE_CACHE.miss();
+                return None;
+            };
             item.last_access.store(self.next_tick(), Ordering::Relaxed);
-        }
+            item.size
+        };
         match std::fs::File::open(self.item_path(hash)) {
-            Ok(f) => Some(Arc::new(f)),
+            Ok(f) => {
+                metrics::FILE_CACHE.hit(size);
+                Some(Arc::new(f))
+            }
             Err(e) => {
                 warn!("file_cache: open {hash} failed ({e}); forgetting entry");
                 self.forget(hash).await;
+                metrics::FILE_CACHE.miss();
                 None
             }
         }
@@ -299,6 +308,7 @@ impl FileCache {
         let actual_size = fs::metadata(&tmp_path)
             .map_err(|e| io_err(format!("stat {tmp_path:?}: {e}")))?
             .len();
+        metrics::FILE_CACHE.fetched(actual_size);
         if let Some(expected) = expected_size
             && actual_size != expected
         {
@@ -446,6 +456,40 @@ mod tests {
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut (&*f), &mut buf).unwrap();
         assert_eq!(buf, payload);
+    }
+
+    #[tokio::test]
+    async fn hits_and_misses_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
+        let stats = &metrics::FILE_CACHE;
+        let snapshot = || {
+            let text = metrics::render(&[("file", stats)]);
+            let value = |name: &str| -> u64 {
+                let prefix = format!("{name}{{cache=\"file\"}} ");
+                text.lines()
+                    .find_map(|l| l.strip_prefix(&prefix))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            [
+                value("hf_mount_cache_hits_total"),
+                value("hf_mount_cache_misses_total"),
+                value("hf_mount_cache_hit_bytes_total"),
+                value("hf_mount_cache_miss_bytes_total"),
+            ]
+        };
+        let before = snapshot();
+        assert!(cache.try_open("counted00").await.is_none());
+        populate_with(&cache, "counted00", vec![b'c'; 42]).await;
+        cache.try_open("counted00").await.unwrap();
+        let after = snapshot();
+        // The counters are process-wide and other tests run in parallel.
+        assert!(after[0] > before[0]);
+        assert!(after[1] > before[1]);
+        assert!(after[2] >= before[2] + 42);
+        assert!(after[3] >= before[3] + 42);
     }
 
     #[tokio::test]

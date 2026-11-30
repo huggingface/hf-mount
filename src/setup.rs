@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tracing::{info, warn};
+use xet_client::chunk_cache::ChunkCache;
 use xet_data::processing::configurations::TranslatorConfig;
 use xet_data::processing::data_client::default_config;
 use xet_data::processing::{CacheConfig, FileDownloadSession, create_remote_client, get_cache};
@@ -15,6 +16,7 @@ use xet_runtime::core::XetContext;
 use crate::cached_xet_client::CachedXetClient;
 use crate::file_cache::FileCache;
 use crate::hub_api::{HubApiClient, HubTokenRefresher, SourceKind, parse_repo_id, split_path_prefix};
+use crate::metrics::{self, CountingChunkCache};
 use crate::overlay::OverlayBacking;
 use crate::virtual_fs::{VfsConfig, VirtualFs};
 use crate::window_plans::{WindowPlans, WindowPlansMode};
@@ -314,6 +316,13 @@ pub struct MountOptions {
     /// Writes are never pushed to remote.
     #[arg(long, default_value_t = false)]
     pub overlay: bool,
+
+    /// Serve local disk cache counters (hits, misses, bytes) in the
+    /// Prometheus text format on `http://<addr>/metrics`, e.g.
+    /// `127.0.0.1:9100`. Off by default. Mounts of one process (the
+    /// sidecar) share the first address given.
+    #[arg(long)]
+    pub metrics_addr: Option<std::net::SocketAddr>,
 }
 
 /// CLI args for the foreground FUSE/NFS binaries.
@@ -596,8 +605,15 @@ pub fn build_with_runtime(
             cache_directory: xorbs_dir,
             cache_size: options.cache_size,
         };
-        Some(get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache"))
+        let cache = get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache");
+        Some(CountingChunkCache::new(cache, &metrics::CHUNK_CACHE) as Arc<dyn ChunkCache>)
     };
+
+    if let Some(addr) = options.metrics_addr {
+        runtime
+            .block_on(metrics::start(addr))
+            .unwrap_or_else(|e| panic!("Failed to serve metrics on {addr}: {e}"));
+    }
 
     let raw_client = runtime
         .block_on(create_remote_client(
