@@ -128,7 +128,8 @@ pub fn render() -> String {
     out
 }
 
-/// `ChunkCache` wrapper that counts hits, misses and the bytes of each.
+/// `ChunkCache` wrapper that counts hits, misses and hit bytes. Miss bytes
+/// are counted by `CachedXetClient`, which sees every remote fetch.
 pub struct CountingChunkCache {
     inner: Arc<dyn ChunkCache>,
     stats: Arc<CacheStats>,
@@ -162,8 +163,6 @@ impl ChunkCache for CountingChunkCache {
         chunk_byte_indices: &[u32],
         data: &[u8],
     ) -> Result<(), ChunkCacheError> {
-        // xet-core puts every range it downloaded after a miss.
-        self.stats.fetched(data.len() as u64);
         self.inner.put(key, range, chunk_byte_indices, data).await
     }
 }
@@ -231,7 +230,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn counting_cache_counts_hits_misses_and_bytes() {
+    async fn counting_cache_counts_hits_misses_and_hit_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let config = CacheConfig {
             cache_directory: dir.path().to_path_buf(),
@@ -250,7 +249,7 @@ mod tests {
         assert!(cache.get(&key, &range).await.unwrap().is_some());
         assert!(cache.get(&key, &range).await.unwrap().is_some());
 
-        assert_eq!(stats.snapshot(), [2, 1, 10, 5]);
+        assert_eq!(stats.snapshot(), [2, 1, 10, 0]);
     }
 
     fn line(text: &str, name: &str, source: &str, layer: &str) -> Option<u64> {

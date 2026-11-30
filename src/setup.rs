@@ -615,7 +615,7 @@ pub fn build_with_runtime(
     if let Some(fc) = &file_cache {
         metrics::register(hub_client.source().to_string(), "file", fc.stats.clone());
     }
-    let uncached_stats = chunk_stats.or_else(|| file_cache.as_ref().map(|fc| fc.stats.clone()));
+    let miss_stats = chunk_stats.or_else(|| file_cache.as_ref().map(|fc| fc.stats.clone()));
 
     let raw_client = runtime
         .block_on(create_remote_client(
@@ -626,7 +626,7 @@ pub fn build_with_runtime(
         .expect("Failed to create storage client");
     let window_plans = (options.window_plans != WindowPlansMode::Off)
         .then(|| WindowPlans::new(Arc::new(raw_client.clone()), options.window_plans));
-    let cached_client = CachedXetClient::with_window_plans(raw_client, window_plans.clone());
+    let cached_client = CachedXetClient::with_window_plans(raw_client, window_plans.clone(), miss_stats);
     let download_session = FileDownloadSession::from_client(&xet_ctx, cached_client.clone(), xorb_cache.clone());
     let upload_config = if remote_read_only { None } else { Some(cas_config) };
     let xet_sessions = XetSessions::new(
@@ -636,7 +636,6 @@ pub fn build_with_runtime(
         cached_client,
         xorb_cache,
         window_plans,
-        uncached_stats,
     );
 
     let advanced_writes = options.advanced_writes || options.overlay || (is_nfs && !read_only);

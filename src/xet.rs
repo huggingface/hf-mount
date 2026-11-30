@@ -13,7 +13,6 @@ use xet_data::processing::{FileDownloadSession, FileUploadSession, Sha256Policy,
 use xet_runtime::core::XetContext;
 
 use crate::error::{Error, Result};
-use crate::metrics::CacheStats;
 use crate::window_plans::WindowPlans;
 
 // ── Traits ───────────────────────────────────────────────────────────
@@ -67,9 +66,6 @@ pub struct XetSessions {
     chunk_cache: Option<Arc<dyn ChunkCache>>,
     /// Window plans of `cas_client`, told the size of the files read.
     windows: Option<Arc<WindowPlans>>,
-    /// Counters of the active disk cache. Streams without the chunk cache
-    /// add their bytes as miss bytes; the chunk cache counts its own.
-    uncached_stats: Option<Arc<CacheStats>>,
 }
 
 impl XetSessions {
@@ -80,7 +76,6 @@ impl XetSessions {
         cas_client: Arc<dyn Client>,
         chunk_cache: Option<Arc<dyn ChunkCache>>,
         windows: Option<Arc<WindowPlans>>,
-        uncached_stats: Option<Arc<CacheStats>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             ctx,
@@ -89,7 +84,6 @@ impl XetSessions {
             cas_client,
             chunk_cache,
             windows,
-            uncached_stats,
         })
     }
 
@@ -164,12 +158,7 @@ impl XetOps for XetSessions {
         cached: bool,
     ) -> Result<Box<dyn DownloadStreamOps>> {
         let stream = self.download_stream(file_info, offset, end, cached)?;
-        let stats = if cached && self.chunk_cache.is_some() {
-            None
-        } else {
-            self.uncached_stats.clone()
-        };
-        Ok(Box::new(DownloadStreamWrapper { stream, stats }))
+        Ok(Box::new(DownloadStreamWrapper(stream)))
     }
 
     async fn warm_reconstruction_cache(&self, xet_hash: &str) {
@@ -181,21 +170,12 @@ impl XetOps for XetSessions {
 
 // ── DownloadStreamWrapper ─────────────────────────────────────────────
 
-struct DownloadStreamWrapper {
-    stream: DownloadStream,
-    /// Set when the stream does not go through the chunk cache: its bytes
-    /// count as miss bytes.
-    stats: Option<Arc<CacheStats>>,
-}
+struct DownloadStreamWrapper(DownloadStream);
 
 #[async_trait::async_trait]
 impl DownloadStreamOps for DownloadStreamWrapper {
     async fn next(&mut self) -> Result<Option<Bytes>> {
-        let chunk = self.stream.next().await?;
-        if let (Some(stats), Some(data)) = (&self.stats, &chunk) {
-            stats.fetched(data.len() as u64);
-        }
-        Ok(chunk)
+        Ok(self.0.next().await?)
     }
 }
 
@@ -388,7 +368,8 @@ mod tests {
     use xet_runtime::config::XetConfig;
 
     use super::*;
-    use crate::metrics::CountingChunkCache;
+    use crate::cached_xet_client::CachedXetClient;
+    use crate::metrics::{CacheStats, CountingChunkCache};
 
     const OFFSETS: &[u32] = &[0, 4, 8];
     const DATA: &[u8] = b"abcdefgh";
@@ -447,24 +428,24 @@ mod tests {
         len
     }
 
-    /// A stream without the chunk cache counts its bytes as miss bytes. A
-    /// stream through the chunk cache is counted by the cache only, once.
+    /// Every remote fetch counts its bytes as miss bytes once, whether it goes
+    /// through the chunk cache, bypasses it, or downloads a whole file.
     #[tokio::test]
-    async fn streams_that_bypass_the_chunk_cache_count_miss_bytes() {
+    async fn every_remote_fetch_counts_miss_bytes_once() {
         let ctx = XetContext::default().unwrap();
         let memory_client = MemoryClient::new(ctx.clone());
         let file = memory_client.upload_random_file(&[(1, (0, 4))], 1024).await.unwrap();
         let size = file.data.len() as u64;
         let file_info = XetFileInfo::new(file.file_hash.hex(), size);
 
+        let stats = Arc::new(CacheStats::default());
+        let client = CachedXetClient::with_window_plans(memory_client, None, Some(stats.clone()));
         let dir = tempfile::tempdir().unwrap();
         let config = CacheConfig {
-            cache_directory: dir.path().to_path_buf(),
+            cache_directory: dir.path().join("xorbs"),
             cache_size: 1 << 30,
         };
-        let stats = Arc::new(CacheStats::default());
         let cache = CountingChunkCache::new(get_cache(&ctx.config, &config).unwrap(), stats.clone());
-        let client: Arc<dyn Client> = memory_client;
         let sessions = XetSessions::new(
             ctx.clone(),
             FileDownloadSession::from_client(&ctx, client.clone(), None),
@@ -472,7 +453,6 @@ mod tests {
             client,
             Some(cache),
             None,
-            Some(stats.clone()),
         );
 
         assert_eq!(drain(&sessions, &file_info, false).await, size);
@@ -481,7 +461,9 @@ mod tests {
         assert_eq!(drain(&sessions, &file_info, true).await, size);
         assert_eq!(stats.snapshot(), [0, 1, 0, 2 * size]);
 
-        assert_eq!(drain(&sessions, &file_info, true).await, size);
-        assert_eq!(stats.snapshot(), [1, 1, size, 2 * size]);
+        let dest = dir.path().join("whole");
+        sessions.download_to_file(file_info.hash(), size, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), file.data);
+        assert_eq!(stats.snapshot(), [0, 1, 0, 3 * size]);
     }
 }
