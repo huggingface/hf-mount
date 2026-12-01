@@ -362,11 +362,14 @@ impl StreamingWriterOps for StreamingWriter {
 mod tests {
     use std::time::Duration;
 
+    use xet_client::cas_client::{ClientTestingUtils, MemoryClient};
     use xet_client::cas_types::{ChunkRange, Key};
     use xet_data::processing::{CacheConfig, get_cache};
     use xet_runtime::config::XetConfig;
 
     use super::*;
+    use crate::cached_xet_client::CachedXetClient;
+    use crate::metrics::{CacheStats, CountingChunkCache};
 
     const OFFSETS: &[u32] = &[0, 4, 8];
     const DATA: &[u8] = b"abcdefgh";
@@ -412,5 +415,55 @@ mod tests {
         assert!(miss.unwrap().is_none());
         let hit = cache.get(&key, &range).await.unwrap().expect("the cache serves again");
         assert_eq!(hit.data, DATA);
+    }
+
+    async fn drain(sessions: &XetSessions, file_info: &XetFileInfo, cached: bool) -> u64 {
+        let mut stream = sessions
+            .download_stream_boxed(file_info, 0, file_info.file_size().unwrap(), cached)
+            .unwrap();
+        let mut len = 0;
+        while let Some(chunk) = stream.next().await.unwrap() {
+            len += chunk.len() as u64;
+        }
+        len
+    }
+
+    /// Every remote fetch counts its bytes as miss bytes once, whether it goes
+    /// through the chunk cache, bypasses it, or downloads a whole file.
+    #[tokio::test]
+    async fn every_remote_fetch_counts_miss_bytes_once() {
+        let ctx = XetContext::default().unwrap();
+        let memory_client = MemoryClient::new(ctx.clone());
+        let file = memory_client.upload_random_file(&[(1, (0, 4))], 1024).await.unwrap();
+        let size = file.data.len() as u64;
+        let file_info = XetFileInfo::new(file.file_hash.hex(), size);
+
+        let stats = Arc::new(CacheStats::default());
+        let client = CachedXetClient::with_window_plans(memory_client, None, Some(stats.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let config = CacheConfig {
+            cache_directory: dir.path().join("xorbs"),
+            cache_size: 1 << 30,
+        };
+        let cache = CountingChunkCache::new(get_cache(&ctx.config, &config).unwrap(), stats.clone());
+        let sessions = XetSessions::new(
+            ctx.clone(),
+            FileDownloadSession::from_client(&ctx, client.clone(), None),
+            None,
+            client,
+            Some(cache),
+            None,
+        );
+
+        assert_eq!(drain(&sessions, &file_info, false).await, size);
+        assert_eq!(stats.snapshot(), [0, 0, 0, size]);
+
+        assert_eq!(drain(&sessions, &file_info, true).await, size);
+        assert_eq!(stats.snapshot(), [0, 1, 0, 2 * size]);
+
+        let dest = dir.path().join("whole");
+        sessions.download_to_file(file_info.hash(), size, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), file.data);
+        assert_eq!(stats.snapshot(), [0, 1, 0, 3 * size]);
     }
 }

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tracing::{info, warn};
+use xet_client::chunk_cache::ChunkCache;
 use xet_data::processing::configurations::TranslatorConfig;
 use xet_data::processing::data_client::default_config;
 use xet_data::processing::{CacheConfig, FileDownloadSession, create_remote_client, get_cache};
@@ -15,6 +16,7 @@ use xet_runtime::core::XetContext;
 use crate::cached_xet_client::CachedXetClient;
 use crate::file_cache::FileCache;
 use crate::hub_api::{HubApiClient, HubTokenRefresher, SourceKind, parse_repo_id, split_path_prefix};
+use crate::metrics::{self, CacheStats, CountingChunkCache};
 use crate::overlay::OverlayBacking;
 use crate::virtual_fs::{VfsConfig, VirtualFs};
 use crate::window_plans::{WindowPlans, WindowPlansMode};
@@ -325,6 +327,12 @@ pub struct Args {
 
     #[command(flatten)]
     pub options: MountOptions,
+
+    /// Serve local disk cache counters (hits, misses, bytes) in the
+    /// Prometheus text format on `http://<addr>/metrics`, e.g.
+    /// `127.0.0.1:9100`. Off by default.
+    #[arg(long)]
+    pub metrics_addr: Option<std::net::SocketAddr>,
 }
 
 /// Everything needed to run a mount backend (FUSE or NFS).
@@ -586,8 +594,8 @@ pub fn build_with_runtime(
         None
     };
 
-    let xorb_cache = if options.no_disk_cache || file_cache.is_some() {
-        None
+    let (xorb_cache, chunk_stats) = if options.no_disk_cache || file_cache.is_some() {
+        (None, None)
     } else {
         let xorbs_dir = options.cache_dir.join("xorbs");
         std::fs::create_dir_all(&xorbs_dir)
@@ -596,8 +604,18 @@ pub fn build_with_runtime(
             cache_directory: xorbs_dir,
             cache_size: options.cache_size,
         };
-        Some(get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache"))
+        let cache = get_cache(&xet_ctx.config, &config).expect("Failed to create chunk cache");
+        let stats = Arc::new(CacheStats::default());
+        metrics::register(hub_client.source().to_string(), "chunk", stats.clone());
+        (
+            Some(CountingChunkCache::new(cache, stats.clone()) as Arc<dyn ChunkCache>),
+            Some(stats),
+        )
     };
+    if let Some(fc) = &file_cache {
+        metrics::register(hub_client.source().to_string(), "file", fc.stats.clone());
+    }
+    let miss_stats = chunk_stats.or_else(|| file_cache.as_ref().map(|fc| fc.stats.clone()));
 
     let raw_client = runtime
         .block_on(create_remote_client(
@@ -608,7 +626,7 @@ pub fn build_with_runtime(
         .expect("Failed to create storage client");
     let window_plans = (options.window_plans != WindowPlansMode::Off)
         .then(|| WindowPlans::new(Arc::new(raw_client.clone()), options.window_plans));
-    let cached_client = CachedXetClient::with_window_plans(raw_client, window_plans.clone());
+    let cached_client = CachedXetClient::with_window_plans(raw_client, window_plans.clone(), miss_stats);
     let download_session = FileDownloadSession::from_client(&xet_ctx, cached_client.clone(), xorb_cache.clone());
     let upload_config = if remote_read_only { None } else { Some(cas_config) };
     let xet_sessions = XetSessions::new(
@@ -791,7 +809,19 @@ pub fn setup(is_nfs: bool) -> MountSetup {
     raise_fd_limit();
     let args = Args::parse();
     init_tracing(false);
-    build(args.source, args.options, is_nfs)
+    let setup = build(args.source, args.options, is_nfs);
+    if let Some(addr) = args.metrics_addr {
+        start_metrics(&setup.runtime, addr);
+    }
+    setup
+}
+
+/// Serve the cache counters on `addr`. A failure is logged, not fatal: the
+/// mounts of the process keep working without metrics.
+pub fn start_metrics(runtime: &tokio::runtime::Handle, addr: std::net::SocketAddr) {
+    if let Err(e) = runtime.block_on(metrics::start(addr)) {
+        tracing::error!("Failed to serve metrics on {addr}, continuing without them: {e}");
+    }
 }
 
 /// Try to raise the soft file descriptor limit to avoid "Too many open files"

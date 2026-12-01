@@ -19,6 +19,7 @@ pub mod follow;
 #[cfg(all(unix, feature = "fuse"))]
 pub mod fuse;
 pub mod hub_api;
+pub mod metrics;
 #[cfg(feature = "nfs")]
 pub mod nfs;
 pub mod overlay;

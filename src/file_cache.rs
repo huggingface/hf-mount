@@ -23,6 +23,7 @@ use tokio::sync::{RwLock, Semaphore, broadcast};
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
+use crate::metrics::CacheStats;
 
 const FILES_DIR: &str = "files";
 const TMP_DIR: &str = ".tmp";
@@ -55,6 +56,8 @@ pub struct FileCache {
     /// Monotonic counter issued on every `try_open` / insert to order LRU
     /// without taking a write lock on the hot path.
     clock: AtomicU64,
+    /// Opens served from the cache or not. The VFS counts the bytes read.
+    pub(crate) stats: Arc<CacheStats>,
 }
 
 impl FileCache {
@@ -87,6 +90,7 @@ impl FileCache {
             // Seed the clock past the largest mtime-derived tick so newly
             // assigned ticks remain monotonically newer than rediscovered ones.
             clock: AtomicU64::new(max_seen_tick.saturating_add(1)),
+            stats: Arc::default(),
         }))
     }
 
@@ -170,14 +174,21 @@ impl FileCache {
         }
         {
             let state = self.state.read().await;
-            let item = state.items.get(hash)?;
+            let Some(item) = state.items.get(hash) else {
+                self.stats.miss();
+                return None;
+            };
             item.last_access.store(self.next_tick(), Ordering::Relaxed);
         }
         match std::fs::File::open(self.item_path(hash)) {
-            Ok(f) => Some(Arc::new(f)),
+            Ok(f) => {
+                self.stats.hit();
+                Some(Arc::new(f))
+            }
             Err(e) => {
                 warn!("file_cache: open {hash} failed ({e}); forgetting entry");
                 self.forget(hash).await;
+                self.stats.miss();
                 None
             }
         }
@@ -446,6 +457,16 @@ mod tests {
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut (&*f), &mut buf).unwrap();
         assert_eq!(buf, payload);
+    }
+
+    #[tokio::test]
+    async fn opens_count_hits_and_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
+        assert!(cache.try_open("counted00").await.is_none());
+        populate_with(&cache, "counted00", vec![b'c'; 42]).await;
+        cache.try_open("counted00").await.unwrap();
+        assert_eq!(cache.stats.snapshot(), [1, 1, 0, 0]);
     }
 
     #[tokio::test]
