@@ -275,9 +275,19 @@ pub struct TreeEntry {
     #[serde(default)]
     pub oid: Option<String>,
     pub mtime: Option<String>,
+    /// Sub-millisecond remainder of `mtime` (buckets only).
+    #[serde(default)]
+    pub mtime_nanos: Option<u32>,
     /// Stored POSIX `st_mode` (buckets only; absent when the file has none).
     #[serde(default)]
     pub mode: Option<u32>,
+}
+
+impl TreeEntry {
+    /// Stored mtime, when the entry has one.
+    pub fn stored_mtime(&self) -> Option<SystemTime> {
+        self.mtime.as_deref().map(|m| mtime_with_nanos(m, self.mtime_nanos))
+    }
 }
 
 /// Raw tree entry from the repo `/tree` API (different shape from bucket tree).
@@ -972,6 +982,7 @@ impl HubApiClient {
                     xet_hash: raw.xet_hash,
                     oid: raw.oid,
                     mtime: raw.last_commit.and_then(|c| c.date),
+                    mtime_nanos: None,
                     mode: None,
                 });
             }
@@ -1233,9 +1244,17 @@ impl HubApiClient {
 pub fn mtime_from_str(s: &str) -> SystemTime {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
-        .and_then(|dt| u64::try_from(dt.timestamp()).ok())
-        .map(|secs| UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        .and_then(|dt| {
+            let secs = u64::try_from(dt.timestamp()).ok()?;
+            Some(UNIX_EPOCH + std::time::Duration::new(secs, dt.timestamp_subsec_nanos()))
+        })
         .unwrap_or(UNIX_EPOCH)
+}
+
+/// A bucket file's stored mtime: the ISO8601 `mtime` (millisecond precision)
+/// plus its `mtimeNanos` sub-millisecond remainder.
+pub fn mtime_with_nanos(mtime: &str, nanos: Option<u32>) -> SystemTime {
+    mtime_from_str(mtime) + std::time::Duration::from_nanos(nanos.unwrap_or(0).into())
 }
 
 /// Parse HTTP-date format (e.g. "Sat, 28 Feb 2026 14:52:39 GMT") from Last-Modified header.
@@ -1484,6 +1503,28 @@ mod tests {
         assert!(rfc3339 > UNIX_EPOCH);
         assert!(http_date > UNIX_EPOCH);
         assert_eq!(rfc3339, http_date);
+    }
+
+    #[test]
+    fn test_mtime_keeps_sub_second_precision() {
+        let base = mtime_from_str("2026-02-28T14:52:39Z");
+        assert_eq!(
+            mtime_from_str("2026-02-28T14:52:39.123Z"),
+            base + Duration::from_millis(123)
+        );
+        assert_eq!(
+            mtime_with_nanos("2026-02-28T14:52:39.123Z", Some(456_789)),
+            base + Duration::from_nanos(123_456_789)
+        );
+        let entries: Vec<TreeEntry> = serde_json::from_str(
+            r#"[{"path":"a","type":"file","mtime":"2026-02-28T14:52:39.123Z","mtimeNanos":456789},{"path":"b","type":"file"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            entries[0].stored_mtime(),
+            Some(base + Duration::from_nanos(123_456_789))
+        );
+        assert_eq!(entries[1].stored_mtime(), None);
     }
 
     #[test]

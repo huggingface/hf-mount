@@ -3,7 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use tracing::{debug, error, info, warn};
@@ -71,6 +71,8 @@ const NEG_CACHE_CAPACITY: usize = 1_000;
 /// between batches so the kernel can drain.
 const INVAL_BATCH_SIZE: usize = 64;
 const INVAL_BATCH_PAUSE: Duration = Duration::from_millis(10);
+/// Longest symlink target `readlink` fetches (Linux `PATH_MAX`).
+const MAX_SYMLINK_TARGET: u64 = 4096;
 
 /// What to drop when invalidating a cached inode.
 ///
@@ -140,8 +142,9 @@ pub struct VfsConfig {
     pub gid: u32,
     /// Mode reported for directories listed from the remote (no POSIX metadata upstream).
     pub dir_mode: u16,
-    /// Mode reported for files listed from the remote.
-    pub file_mode: u16,
+    /// Mode reported for files without a stored mode (default 0644). When
+    /// set (`--file-mode` passed), its bits are also added to stored modes.
+    pub file_mode: Option<u16>,
     pub poll_interval_secs: u64,
     /// Maximum concurrent tree-listing requests per poll round.
     /// Must be >= 1.
@@ -230,6 +233,8 @@ pub struct VirtualFs {
     gid: u32,
     dir_mode: u16,
     file_mode: u16,
+    /// Bits of an explicit `--file-mode`, added to every file's own mode.
+    file_mode_floor: u16,
     /// Negative lookup cache: paths known to not exist (TTL-based).
     negative_cache: Arc<RwLock<HashMap<String, Instant>>>,
     /// Per-directory loading locks: serializes concurrent ensure_children_loaded() calls
@@ -398,7 +403,8 @@ impl VirtualFs {
             uid: config.uid,
             gid: config.gid,
             dir_mode: config.dir_mode,
-            file_mode: config.file_mode,
+            file_mode: config.file_mode.unwrap_or(0o644),
+            file_mode_floor: config.file_mode.unwrap_or(0),
             negative_cache,
             dir_loading_locks: Mutex::new(HashMap::new()),
             pending_commits: Mutex::new(HashMap::new()),
@@ -788,13 +794,14 @@ impl VirtualFs {
     // ── Helpers ─────────────────────────────────────────────────────────
 
     fn make_vfs_attr(&self, entry: &InodeEntry) -> VirtualFsAttr {
-        // A file's own (stored) mode wins over `--file-mode`; read-only
-        // mounts still strip the write bits.
+        // A file's own (stored) mode wins over the `--file-mode` default, plus
+        // the bits of an explicit `--file-mode`; read-only mounts still strip
+        // the write bits.
         let perm = match (entry.kind, entry.stored_perm()) {
             (InodeKind::Symlink, _) => 0o777,
             (InodeKind::File, Some(perm)) if self.read_only => perm & !0o222,
             (InodeKind::File, None) if self.read_only => 0o444,
-            (InodeKind::File, None) => self.file_mode,
+            (InodeKind::File, perm) => perm.unwrap_or(self.file_mode) | self.file_mode_floor,
             (InodeKind::Directory, _) if self.read_only => 0o555,
             _ => entry.mode,
         };
@@ -923,7 +930,7 @@ impl VirtualFs {
                         remote_hash.map(|s| s.to_string()),
                         remote_etag.map(|s| s.to_string()),
                         remote_size,
-                        remote_mtime,
+                        Some(remote_mtime),
                         head_info.mode,
                     );
                     let kind = if inodes.has_open_handles(ino) {
@@ -938,9 +945,25 @@ impl VirtualFs {
                     if remote_etag.is_some() {
                         entry.etag = remote_etag.map(|s| s.to_string());
                     }
-                    // Metadata-only change (e.g. a remote chmod).
-                    if !entry.is_dirty() && entry.stored_perm() != inode::perm_bits(head_info.mode) {
-                        entry.set_stored_mode(head_info.mode);
+                    // Metadata-only change (e.g. a remote chmod or touch).
+                    // `Last-Modified` has second precision: a local mtime in
+                    // the same second is kept as is.
+                    let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).ok();
+                    let remote_mtime = head_info
+                        .last_modified
+                        .as_deref()
+                        .map(crate::hub_api::mtime_from_http_date)
+                        .filter(|&mtime| secs(mtime) != secs(entry.mtime));
+                    let remote_perm = inode::perm_bits(head_info.mode);
+                    let mode_changed = inode::perm_bits(entry.stored_mode()) != remote_perm;
+                    if (mode_changed || remote_mtime.is_some()) && !entry.is_dirty() && entry.accepts_remote_metadata()
+                    {
+                        if mode_changed {
+                            entry.set_stored_mode(head_info.mode);
+                        }
+                        if let Some(mtime) = remote_mtime {
+                            entry.mtime = mtime;
+                        }
                         to_invalidate.push((ino, InvalKind::AttrOnly));
                     }
                 }
@@ -1071,11 +1094,8 @@ impl VirtualFs {
                     InodeKind::from_file_mode(entry.mode)
                 };
                 let size = entry.size.unwrap_or(0);
-                let mtime = entry
-                    .mtime
-                    .as_deref()
-                    .map(crate::hub_api::mtime_from_str)
-                    .unwrap_or_else(|| self.hub_client.default_mtime());
+                let stored_mtime = entry.stored_mtime();
+                let mtime = stored_mtime.unwrap_or_else(|| self.hub_client.default_mtime());
                 let default_mode = if kind == InodeKind::Directory {
                     self.dir_mode
                 } else {
@@ -1109,12 +1129,19 @@ impl VirtualFs {
                 );
                 let rel_name = rel_path.to_string();
                 seen_names.insert(rel_name);
+                let held = inodes.get(ino).is_some_and(|e| inodes.is_held_locally(e));
                 if let Some(e) = inodes.get_mut(ino) {
                     if let Some(oid) = entry.oid {
                         e.etag = Some(oid);
                     }
-                    if e.kind != InodeKind::Directory && !e.is_dirty() {
+                    // Also refreshes the mode and mtime of a file cached
+                    // already, unless a local change is pending or was just
+                    // committed (the listing may predate it).
+                    if e.kind != InodeKind::Directory && !held && e.accepts_remote_metadata() {
                         e.set_stored_mode(entry.mode);
+                        if let Some(mtime) = stored_mtime {
+                            e.mtime = mtime;
+                        }
                     }
                 }
             }
@@ -2204,6 +2231,7 @@ impl VirtualFs {
                 entry.set_dirty();
                 entry.size = 0;
                 entry.mtime = SystemTime::now();
+                entry.mtime_dirty = true;
                 entry.xet_hash = None;
                 channel
                     .dirty_generation_at_open
@@ -2439,6 +2467,7 @@ impl VirtualFs {
                             entry.size = new_end;
                         }
                         entry.mtime = SystemTime::now();
+                        entry.mtime_dirty = true;
                         entry.set_dirty();
                     }
                     inodes.touch(handle_ino);
@@ -2504,6 +2533,7 @@ impl VirtualFs {
                 if let Some(entry) = inodes.get_mut(handle_ino) {
                     entry.size = new_size;
                     entry.mtime = SystemTime::now();
+                    entry.mtime_dirty = true;
                 }
 
                 Ok(len as u32)
@@ -2865,14 +2895,25 @@ impl VirtualFs {
             return Err(e.to_errno());
         }
 
-        let mut inodes = self.inode_table.write().expect("inodes poisoned");
-        if let Some(entry) = inodes.get_mut(ino) {
-            entry.apply_commit(
-                file_info.hash(),
-                file_info.file_size().expect("upload returned XetFileInfo without size"),
-                channel.dirty_generation_at_open.load(Ordering::Relaxed),
-            );
-        }
+        let follow_up = {
+            let mut inodes = self.inode_table.write().expect("inodes poisoned");
+            inodes.get_mut(ino).and_then(|entry| {
+                entry.apply_commit(
+                    file_info.hash(),
+                    file_info.file_size().expect("upload returned XetFileInfo without size"),
+                    channel.dirty_generation_at_open.load(Ordering::Relaxed),
+                );
+                entry.committed_metadata(Some(mtime), Some(mode));
+                // A chmod / touch made while the commit was in flight.
+                (!entry.is_dirty() && entry.meta_dirty()).then(|| {
+                    (
+                        entry.full_path.to_string(),
+                        entry.mtime_dirty.then_some(entry.mtime),
+                        entry.mode_dirty.then(|| entry.stored_mode()),
+                    )
+                })
+            })
+        };
 
         info!(
             "Committed file: {} (hash={}, size={})",
@@ -2885,6 +2926,12 @@ impl VirtualFs {
         // waiting concurrent caller observes it. Callers re-set it after we
         // return (harmless) — they cannot do it under the lock.
         *channel.state.lock().expect("state poisoned") = CommitState::Committed;
+
+        if let Some((path, mtime, mode)) = follow_up {
+            // The content is committed: a failed metadata update is not a
+            // failed close.
+            let _ = self.send_metadata(ino, path, mtime, mode).await;
+        }
 
         Ok(())
     }
@@ -3114,6 +3161,7 @@ impl VirtualFs {
             path: source.full_path.clone(),
             xet_hash: hash,
             size: source.size,
+            mtime: source.mtime,
             mode: source.mode,
             stored_mode: source.stored_mode(),
             uid: source.uid,
@@ -3287,7 +3335,7 @@ impl VirtualFs {
         let ops = [BatchOp::add_file(
             new_full_path.clone(),
             source.xet_hash.clone(),
-            now,
+            source.mtime,
             source.stored_mode,
         )];
         if let Err(e) = self.hub_client.batch_operations(&ops).await {
@@ -3326,7 +3374,7 @@ impl VirtualFs {
             new_full_path,
             InodeKind::File,
             source.size,
-            now,
+            source.mtime,
             Some(source.xet_hash),
             source.mode,
             source.uid,
@@ -3519,33 +3567,21 @@ impl VirtualFs {
 
         self.ensure_children_loaded(parent).await?;
 
-        let validate = |inodes: &InodeTable| -> VirtualFsResult<String> {
+        let now = SystemTime::now();
+        // Re-check parent + EEXIST + insert under one write lock (TOCTOU
+        // guard). Dirty until committed, so remote reports leave it alone
+        // (overlay mode keeps it local, like every other write).
+        let (ino, full_path, dirty_gen) = {
+            let mut inodes = self.inode_table.write().expect("inodes poisoned");
             let parent_entry = match inodes.get(parent) {
                 Some(e) if e.kind == InodeKind::Directory => e,
                 Some(_) => return Err(libc::ENOTDIR),
                 None => return Err(libc::ENOENT),
             };
+            let full_path = inode::child_path(&parent_entry.full_path, name);
             if inodes.lookup_child(parent, name).is_some() {
                 return Err(libc::EEXIST);
             }
-            Ok(inode::child_path(&parent_entry.full_path, name))
-        };
-        let full_path = validate(&self.inode_table.read().expect("inodes poisoned"))?;
-
-        // Persist as a bucket file whose content is the target (overlay mode
-        // keeps it local, like every other write).
-        let now = SystemTime::now();
-        let xet_hash = if self.overlay() {
-            None
-        } else {
-            Some(self.upload_symlink(&full_path, target, now).await?)
-        };
-
-        let ino = {
-            let mut inodes = self.inode_table.write().expect("inodes poisoned");
-            // A concurrent create may have won the name while we uploaded
-            // (same accepted TOCTOU as link()).
-            validate(&inodes)?;
             let ino = inodes.insert(
                 parent,
                 name.to_string(),
@@ -3553,26 +3589,58 @@ impl VirtualFs {
                 InodeKind::Symlink,
                 target.len() as u64,
                 now,
-                xet_hash,
+                None,
                 mode,
                 caller_uid,
                 caller_gid,
             );
-            if let Some(entry) = inodes.get_mut(ino) {
+            let dirty_gen = if let Some(entry) = inodes.get_mut(ino) {
                 entry.symlink_target = Some(target.to_string());
-            }
+                entry.set_dirty();
+                entry.dirty_generation
+            } else {
+                0
+            };
             inodes.touch_parent(parent, now);
-            ino
+            (ino, full_path, dirty_gen)
         };
-
         self.negative_cache_remove(&full_path);
+
+        if let Err(errno) = self.persist_symlink(ino, &full_path, target, dirty_gen).await {
+            self.inode_table.write().expect("inodes poisoned").remove(ino);
+            return Err(errno);
+        }
+
         let inodes = self.inode_table.read().expect("inodes poisoned");
         Ok(self.make_vfs_attr(inodes.get(ino).ok_or(libc::ENOENT)?))
     }
 
-    /// Upload `target` as the content of a symlink file at `full_path` and
-    /// commit it with an `S_IFLNK` mode. Returns the content's xet hash.
-    async fn upload_symlink(&self, full_path: &str, target: &str, mtime: SystemTime) -> VirtualFsResult<String> {
+    /// Store a new symlink as a bucket file whose content is the target:
+    /// a staging file for the next flush with advanced writes, a commit now
+    /// otherwise.
+    async fn persist_symlink(&self, ino: u64, full_path: &str, target: &str, dirty_gen: u64) -> VirtualFsResult<()> {
+        if self.overlay() {
+            return Ok(());
+        }
+        if let Some(fm) = &self.flush_manager {
+            let staging_path = self
+                .staging
+                .path(ino)
+                .expect("staging directory required for advanced writes");
+            std::fs::write(&staging_path, target).map_err(|e| {
+                error!("symlink: writing staging file of {} failed: {}", full_path, e);
+                e.raw_os_error().unwrap_or(libc::EIO)
+            })?;
+            if let Some(sd) = self.staging.dir() {
+                sd.resize_bytes(0, target.len() as u64);
+            }
+            // `rm l && ln -s t l`: the queued delete of the old file must not
+            // remove the new symlink.
+            fm.cancel_delete(full_path);
+            fm.enqueue(ino);
+            return Ok(());
+        }
+
         let upload = async {
             let mut writer = self.xet_sessions.create_streaming_writer().await?;
             writer.write(target.as_bytes()).await?;
@@ -3582,22 +3650,28 @@ impl VirtualFs {
             error!("symlink: upload of {} failed: {}", full_path, e);
             e.to_errno()
         })?;
-        // `rm l && ln -s t l`: the queued delete of the old file must not
-        // remove the new symlink.
-        if let Some(fm) = &self.flush_manager {
-            fm.cancel_delete(full_path);
-        }
-        let op = BatchOp::add_file(
-            full_path.to_string(),
-            info.hash().to_string(),
-            mtime,
-            Some(inode::S_IFLNK | 0o777),
-        );
+
+        // Serializes with unlink, like a streaming commit; the path and mtime
+        // are read last, after a rename or utimens during the upload.
+        let staging_mutex = self.staging.lock(ino);
+        let _guard = staging_mutex.lock().await;
+        let (path, mtime, mode) = {
+            let inodes = self.inode_table.read().expect("inodes poisoned");
+            match inodes.get(ino) {
+                Some(entry) if entry.nlink > 0 => (entry.full_path.to_string(), entry.mtime, entry.stored_mode()),
+                _ => return Ok(()),
+            }
+        };
+        let op = BatchOp::add_file(path.clone(), info.hash().to_string(), mtime, mode);
         if let Err(e) = self.hub_client.batch_operations(&[op]).await {
-            error!("symlink: commit of {} failed: {}", full_path, e);
+            error!("symlink: commit of {} failed: {}", path, e);
             return Err(e.to_errno());
         }
-        Ok(info.hash().to_string())
+        if let Some(entry) = self.inode_table.write().expect("inodes poisoned").get_mut(ino) {
+            entry.apply_commit(info.hash(), target.len() as u64, dirty_gen);
+            entry.committed_metadata(Some(mtime), Some(mode));
+        }
+        Ok(())
     }
 
     /// Symlink target. Symlinks listed from the Hub fetch their content (the
@@ -3615,6 +3689,15 @@ impl VirtualFs {
                 None => return Err(libc::ENOENT),
             }
         };
+        // The size comes from the Hub listing: anyone with write access to
+        // the bucket sets it.
+        if size > MAX_SYMLINK_TARGET {
+            error!(
+                "readlink: target of ino={} is {} bytes, over the {} limit",
+                ino, size, MAX_SYMLINK_TARGET
+            );
+            return Err(libc::EIO);
+        }
 
         let fetch = async {
             let mut stream =
@@ -3622,6 +3705,11 @@ impl VirtualFs {
                     .download_stream_boxed(&XetFileInfo::new(xet_hash.clone(), size), 0, size, false)?;
             let mut content = Vec::with_capacity(size as usize);
             while let Some(chunk) = stream.next().await? {
+                if content.len() + chunk.len() > size as usize {
+                    return Err(crate::error::Error::Io(std::io::Error::other(
+                        "symlink target larger than its size",
+                    )));
+                }
                 content.extend_from_slice(&chunk);
             }
             Ok::<_, crate::error::Error>(content)
@@ -4232,6 +4320,7 @@ impl VirtualFs {
                 if let Some(entry) = inodes.get_mut(ino) {
                     entry.size = new_size;
                     entry.mtime = SystemTime::now();
+                    entry.mtime_dirty = true;
                     entry.ctime = entry.mtime;
                     entry.set_dirty();
                     if new_size == 0 {
@@ -4298,14 +4387,13 @@ impl VirtualFs {
                 (self.persist_metadata(entry, mode_changed, mtime_changed), previous)
             };
             match update {
-                (Some(MetadataUpdate::Commit(op)), previous) => {
-                    if let Err(e) = self.hub_client.batch_operations(&[op]).await {
-                        error!("setattr: metadata update of ino={} failed: {}", ino, e);
+                (Some(MetadataUpdate::Commit { path, mtime, mode }), previous) => {
+                    if let Err(errno) = self.send_metadata(ino, path, mtime, mode).await {
                         // Don't report a mode/mtime the Hub doesn't have.
                         if let Some(entry) = self.inode_table.write().expect("inodes poisoned").get_mut(ino) {
                             (entry.mode, entry.mode_stored, entry.mtime) = previous;
                         }
-                        return Err(e.to_errno());
+                        return Err(errno);
                     }
                 }
                 (Some(MetadataUpdate::Flush), _) => self.schedule_flush(ino),
@@ -4323,30 +4411,62 @@ impl VirtualFs {
     /// Decide how a local chmod / mtime change reaches the Hub (owner and
     /// atime stay local: the Hub stores neither; directories have no stored
     /// metadata). Called under the inode write lock, after the change.
-    fn persist_metadata(&self, entry: &mut InodeEntry, mode: bool, mtime: bool) -> Option<MetadataUpdate> {
-        if !(mode || mtime) || entry.kind == InodeKind::Directory || self.overlay() {
+    fn persist_metadata(
+        &self,
+        entry: &mut InodeEntry,
+        mode_changed: bool,
+        mtime_changed: bool,
+    ) -> Option<MetadataUpdate> {
+        if !(mode_changed || mtime_changed)
+            || entry.kind == InodeKind::Directory
+            || self.overlay()
+            || (!entry.is_dirty() && entry.xet_hash.is_none())
+        {
             return None;
         }
-        if entry.is_dirty() {
-            // The pending upload commits the new metadata. In advanced mode a
-            // flush may already be in flight with the old values: bump the
-            // generation so it doesn't clear dirty, and make the next flush
-            // commit even if the content is unchanged. (A streaming writer
-            // reads mode/mtime at commit time.)
-            if !self.advanced_writes {
-                return None;
-            }
-            entry.meta_dirty = true;
-            entry.set_dirty();
+        entry.mode_dirty |= mode_changed;
+        entry.mtime_dirty |= mtime_changed;
+        if self.flush_manager.is_some() {
+            // Sent with the pending upload, or as `updateMetadata` in the next
+            // batch for a clean file.
             return Some(MetadataUpdate::Flush);
         }
-        // Clean committed file: change only the metadata, no re-upload.
-        entry.xet_hash.as_ref()?;
-        Some(MetadataUpdate::Commit(BatchOp::update_metadata(
-            entry.full_path.to_string(),
-            mtime.then_some(entry.mtime),
-            if mode { entry.stored_mode() } else { None },
-        )))
+        if entry.is_dirty() {
+            // The streaming writer sends it with its commit, or right after.
+            return None;
+        }
+        Some(MetadataUpdate::Commit {
+            path: entry.full_path.to_string(),
+            mtime: entry.mtime_dirty.then_some(entry.mtime),
+            mode: entry.mode_dirty.then(|| entry.stored_mode()),
+        })
+    }
+
+    /// Send a clean entry's pending mode and/or mtime as `updateMetadata`.
+    /// Without a flush manager nothing retries it: the flags drop on failure.
+    async fn send_metadata(
+        &self,
+        ino: u64,
+        path: String,
+        mtime: Option<SystemTime>,
+        mode: Option<Option<u32>>,
+    ) -> VirtualFsResult<()> {
+        let result = self
+            .hub_client
+            .batch_operations(&[BatchOp::update_metadata(path.clone(), mtime, mode.flatten())])
+            .await;
+        if let Some(entry) = self.inode_table.write().expect("inodes poisoned").get_mut(ino) {
+            if result.is_ok() {
+                entry.committed_metadata(mtime, mode);
+            } else {
+                entry.mode_dirty = false;
+                entry.mtime_dirty = false;
+            }
+        }
+        result.map_err(|e| {
+            error!("Metadata update of {} failed: {}", path, e);
+            e.to_errno()
+        })
     }
 
     /// Read a file inode's fields into a `FileEntry` snapshot.
@@ -4517,9 +4637,14 @@ struct StreamingChannel {
 
 /// How `setattr` persists a mode/mtime change, see `persist_metadata`.
 enum MetadataUpdate {
-    /// Send this `updateMetadata` now.
-    Commit(BatchOp),
-    /// Re-flush the dirty file (advanced writes).
+    /// Send these fields now as `updateMetadata` (`mode: Some(None)`: no
+    /// stored mode).
+    Commit {
+        path: String,
+        mtime: Option<SystemTime>,
+        mode: Option<Option<u32>>,
+    },
+    /// Let the flush manager send it.
     Flush,
 }
 
@@ -4528,6 +4653,7 @@ struct LinkSource {
     path: Arc<str>,
     xet_hash: String,
     size: u64,
+    mtime: SystemTime,
     mode: u16,
     stored_mode: Option<u32>,
     uid: u32,

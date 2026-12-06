@@ -569,12 +569,15 @@ impl super::VirtualFs {
                         // An update carries only the fields that changed;
                         // absent fields keep their current value (an omitted
                         // xetHash means "unchanged or not readable with this
-                        // token", never "cleared").
-                        let mtime = change
-                            .mtime
-                            .as_deref()
-                            .or(change.uploaded_at.as_deref())
-                            .map(crate::hub_api::mtime_from_str);
+                        // token", never "cleared"). A file without a stored
+                        // mtime shows its upload time.
+                        let uploaded_at = || change.uploaded_at.as_deref().map(crate::hub_api::mtime_from_str);
+                        let mtime = match &change.mtime {
+                            Some(Some(mtime)) => Some(crate::hub_api::mtime_with_nanos(mtime, change.mtime_nanos)),
+                            Some(None) => uploaded_at(),
+                            None if change.op == FollowOp::Add => uploaded_at(),
+                            None => None,
+                        };
                         if inode_table.merge_remote_file(ino, change.xet_hash.clone(), change.size, mtime, change.mode)
                         {
                             queue_file_invalidation(&inode_table, ino, &mut inos_to_invalidate);
@@ -663,10 +666,10 @@ impl super::VirtualFs {
             hash: Option<String>,
             etag: Option<String>,
             size: u64,
-            mtime: SystemTime,
+            mtime: Option<SystemTime>,
             mode: Option<u32>,
-            /// False for a metadata-only change (e.g. a remote chmod): the
-            /// cached pages stay valid.
+            /// False for a metadata-only change (e.g. a remote chmod or
+            /// touch): the cached pages stay valid.
             content_changed: bool,
         }
         let mut updates = Vec::new();
@@ -696,13 +699,16 @@ impl super::VirtualFs {
                         remote_oid != local.etag.as_deref()
                     };
                     let content_changed = changed || remote_size != local.size;
+                    let remote_mtime = remote.stored_mtime();
+                    let meta_changed = inode::perm_bits(remote.mode) != local.stored_perm
+                        || remote_mtime.is_some_and(|mtime| mtime != local.mtime);
 
-                    if content_changed || inode::perm_bits(remote.mode) != local.stored_perm {
-                        let mtime = remote
-                            .mtime
-                            .as_deref()
-                            .map(crate::hub_api::mtime_from_str)
-                            .unwrap_or(SystemTime::now());
+                    if content_changed || meta_changed {
+                        let mtime = if content_changed {
+                            Some(remote_mtime.unwrap_or_else(SystemTime::now))
+                        } else {
+                            remote_mtime
+                        };
                         updates.push(Update {
                             ino: local.ino,
                             path: path.clone(),

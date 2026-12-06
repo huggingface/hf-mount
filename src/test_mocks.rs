@@ -23,6 +23,7 @@ pub struct MockHub {
     pub batch_log: Mutex<Vec<Vec<BatchOp>>>,
     batch_fail_count: AtomicU32,
     batch_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    batch_calls: AtomicU32,
     /// HTTP status for the next list_tree failure.
     list_tree_fail_status: Mutex<Option<u16>>,
     /// HTTP status for the next head_file failure (used with head_fail).
@@ -61,6 +62,7 @@ impl MockHub {
             batch_log: Mutex::new(Vec::new()),
             batch_fail_count: AtomicU32::new(0),
             batch_barrier: Mutex::new(None),
+            batch_calls: AtomicU32::new(0),
             list_tree_fail_status: Mutex::new(None),
             head_fail_status: Mutex::new(None),
             head_fail: AtomicBool::new(false),
@@ -100,6 +102,7 @@ impl MockHub {
             xet_hash: xet_hash.map(|s| s.to_string()),
             oid: oid.map(|s| s.to_string()),
             mtime: None,
+            mtime_nanos: None,
             mode: None,
         });
         if let Some(hash) = xet_hash {
@@ -124,6 +127,7 @@ impl MockHub {
             xet_hash: None,
             oid: None,
             mtime: None,
+            mtime_nanos: None,
             mode: None,
         });
     }
@@ -194,6 +198,17 @@ impl MockHub {
 
     pub fn set_batch_barrier(&self, barrier: Arc<tokio::sync::Barrier>) {
         *self.batch_barrier.lock().unwrap() = Some(barrier);
+    }
+
+    /// Later batches no longer wait (one already waiting still does).
+    pub fn clear_batch_barrier(&self) {
+        *self.batch_barrier.lock().unwrap() = None;
+    }
+
+    /// Batch calls started, including failed ones and ones still waiting on
+    /// the barrier.
+    pub fn batch_call_count(&self) -> u32 {
+        self.batch_calls.load(Ordering::SeqCst)
     }
 
     pub fn take_batch_log(&self) -> Vec<Vec<BatchOp>> {
@@ -280,6 +295,7 @@ impl HubOps for MockHub {
                         xet_hash: None,
                         oid: None,
                         mtime: None,
+                        mtime_nanos: None,
                         mode: None,
                     });
                 }
@@ -310,6 +326,7 @@ impl HubOps for MockHub {
     }
 
     async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()> {
+        self.batch_calls.fetch_add(1, Ordering::SeqCst);
         // Await barrier if set (for TOCTOU tests)
         let barrier = self.batch_barrier.lock().unwrap().clone();
         if let Some(b) = barrier {
@@ -782,7 +799,7 @@ pub struct TestOpts {
     pub max_staging_size: u64,
     pub read_fetch_timeout: Duration,
     pub dir_mode: u16,
-    pub file_mode: u16,
+    pub file_mode: Option<u16>,
 }
 
 impl Default for TestOpts {
@@ -798,7 +815,7 @@ impl Default for TestOpts {
             max_staging_size: 0,
             read_fetch_timeout: Duration::from_secs(30),
             dir_mode: 0o755,
-            file_mode: 0o644,
+            file_mode: None,
         }
     }
 }
@@ -924,7 +941,7 @@ pub fn make_overlay_test_vfs_with_root(
             uid: 1000,
             gid: 1000,
             dir_mode: 0o755,
-            file_mode: 0o644,
+            file_mode: None,
             poll_interval_secs: 0,
             poll_listing_concurrency: 4,
             live_follow: false,

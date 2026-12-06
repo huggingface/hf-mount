@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::hub_api::{BatchOp, HubOps};
 use crate::xet::XetOps;
 
-use super::inode::InodeTable;
+use super::inode::{InodeKind, InodeTable};
 use super::staging::StagingCoordinator;
 
 enum FlushSignal {
@@ -67,6 +67,7 @@ pub(crate) struct FlushManager {
     /// Queued remote delete paths. Shared with flush_loop, flushed in batch cycle and shutdown.
     pending_deletes: Arc<Mutex<Vec<String>>>,
     hub_client: Arc<dyn HubOps>,
+    inodes: Arc<RwLock<InodeTable>>,
     /// Ensures shutdown runs exactly once. Subsequent calls are no-ops.
     shutdown_once: Once,
 }
@@ -115,7 +116,7 @@ impl FlushManager {
             xet_sessions,
             staging,
             bg_hub,
-            inodes,
+            inodes.clone(),
             bg_errors,
             debounce,
             max_batch_window,
@@ -128,6 +129,7 @@ impl FlushManager {
             errors,
             pending_deletes,
             hub_client,
+            inodes,
             shutdown_once: Once::new(),
         }
     }
@@ -177,7 +179,7 @@ impl FlushManager {
 
     /// Flush all queued remote deletes in a single batch API call.
     pub(crate) async fn flush_deletes(&self) {
-        flush_pending_deletes(&self.pending_deletes, &*self.hub_client).await;
+        flush_pending_deletes(&self.pending_deletes, &*self.hub_client, &self.inodes).await;
     }
 
     // ── Shutdown ────────────────────────────────────────────────────
@@ -298,7 +300,7 @@ async fn flush_loop(
         }
 
         // Flush queued remote deletes alongside dirty writes.
-        flush_pending_deletes(&pending_deletes, &*hub_client).await;
+        flush_pending_deletes(&pending_deletes, &*hub_client, &inodes).await;
 
         // Extract dirty inode IDs (WakeDeletes signals carry no inode).
         let dirty_inos: Vec<u64> = signals
@@ -334,7 +336,7 @@ async fn flush_loop(
 /// get re-uploaded, clean renames send their own batch ops. The window is bounded by a
 /// single Hub round-trip (~100ms). Could be fixed with an in-flight set, but not worth
 /// the complexity given the self-healing behavior.
-async fn flush_pending_deletes(queue: &Mutex<Vec<String>>, hub_client: &dyn HubOps) {
+async fn flush_pending_deletes(queue: &Mutex<Vec<String>>, hub_client: &dyn HubOps, inodes: &RwLock<InodeTable>) {
     let paths: Vec<String> = {
         let mut pending = queue.lock().expect("pending_deletes poisoned");
         if pending.is_empty() {
@@ -347,14 +349,23 @@ async fn flush_pending_deletes(queue: &Mutex<Vec<String>>, hub_client: &dyn HubO
     info!("Flushing {count} queued remote deletes");
     if let Err(e) = hub_client.batch_operations(&ops).await {
         error!("Batch remote delete failed: {}", e);
-        // Re-queue paths from the failed ops for retry.
+        // Re-queue paths from the failed ops for retry, except those a new
+        // file or symlink took meanwhile (`rm f && echo > f`): its add may
+        // already be committed, and the retry would delete it.
+        let inode_table = inodes.read().expect("inodes poisoned");
         let mut pending = queue.lock().expect("pending_deletes poisoned");
+        let mut requeued = 0;
         for op in ops {
-            if let BatchOp::DeleteFile { path } = op {
+            if let BatchOp::DeleteFile { path } = op
+                && !inode_table
+                    .get_by_path(&path)
+                    .is_some_and(|entry| entry.kind != InodeKind::Directory && entry.nlink > 0)
+            {
                 pending.push(path);
+                requeued += 1;
             }
         }
-        warn!("{count} remote delete(s) re-queued for retry");
+        warn!("{requeued} of {count} remote delete(s) re-queued for retry");
     }
 }
 
@@ -373,6 +384,15 @@ struct FlushItem {
     mode: Option<u32>,
     /// Mode/mtime changed since the last commit: commit even when unchanged.
     meta_dirty: bool,
+}
+
+/// A clean file whose mode and/or mtime changed: sent as `updateMetadata`,
+/// without an upload.
+struct MetadataItem {
+    ino: u64,
+    full_path: String,
+    mtime: Option<SystemTime>,
+    mode: Option<Option<u32>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,50 +423,55 @@ async fn flush_batch(
     }
 
     // Snapshot dirty_generation so we only clear dirty if no concurrent writer advanced it.
-    let to_flush: Vec<FlushItem> = {
+    let mut to_flush: Vec<FlushItem> = Vec::new();
+    let mut metadata_items: Vec<MetadataItem> = Vec::new();
+    {
         let inode_table = inodes.read().expect("inodes poisoned");
-        deduped
-            .into_iter()
-            .filter_map(|ino| {
-                let entry = match inode_table.get(ino) {
-                    Some(e) => e,
-                    None => {
-                        debug!("flush: ino={} not found in inode table, skipping", ino);
-                        return None;
-                    }
-                };
-                if entry.nlink == 0 {
-                    debug!("flush: ino={} unlinked, skipping", ino);
-                    return None;
-                }
-                if !entry.is_dirty() {
+        for ino in deduped {
+            let Some(entry) = inode_table.get(ino) else {
+                debug!("flush: ino={} not found in inode table, skipping", ino);
+                continue;
+            };
+            if entry.nlink == 0 {
+                debug!("flush: ino={} unlinked, skipping", ino);
+                continue;
+            }
+            if !entry.is_dirty() {
+                if entry.meta_dirty() && entry.xet_hash.is_some() {
+                    metadata_items.push(MetadataItem {
+                        ino,
+                        full_path: entry.full_path.to_string(),
+                        mtime: entry.mtime_dirty.then_some(entry.mtime),
+                        mode: entry.mode_dirty.then(|| entry.stored_mode()),
+                    });
+                } else {
                     debug!("flush: ino={} path={} not dirty, skipping", ino, entry.full_path);
-                    return None;
                 }
-                let staging_path = staging_dir.path(ino);
-                if !staging_path.exists() {
-                    let msg = format!("staging file missing for {}", entry.full_path);
-                    error!("flush: ino={} {}, skipping", ino, msg);
-                    flush_errors.lock().expect("flush_errors poisoned").insert(ino, msg);
-                    return None;
-                }
-                Some(FlushItem {
-                    ino,
-                    full_path: entry.full_path.to_string(),
-                    staging_path,
-                    pending_deletes: entry.pending_deletes.clone(),
-                    dirty_generation: entry.dirty_generation,
-                    size: entry.size,
-                    prev_xet_hash: entry.xet_hash.clone(),
-                    mtime: entry.mtime,
-                    mode: entry.stored_mode(),
-                    meta_dirty: entry.meta_dirty,
-                })
-            })
-            .collect()
-    };
+                continue;
+            }
+            let staging_path = staging_dir.path(ino);
+            if !staging_path.exists() {
+                let msg = format!("staging file missing for {}", entry.full_path);
+                error!("flush: ino={} {}, skipping", ino, msg);
+                flush_errors.lock().expect("flush_errors poisoned").insert(ino, msg);
+                continue;
+            }
+            to_flush.push(FlushItem {
+                ino,
+                full_path: entry.full_path.to_string(),
+                staging_path,
+                pending_deletes: entry.pending_deletes.clone(),
+                dirty_generation: entry.dirty_generation,
+                size: entry.size,
+                prev_xet_hash: entry.xet_hash.clone(),
+                mtime: entry.mtime,
+                mode: entry.stored_mode(),
+                meta_dirty: entry.meta_dirty(),
+            });
+        }
+    }
 
-    if to_flush.is_empty() {
+    if to_flush.is_empty() && metadata_items.is_empty() {
         // Drop guards before gc — gc_one acquires the same per-inode locks.
         drop(_staging_guards);
         // Still reclaim if other clean staging files pushed us over budget.
@@ -492,7 +517,7 @@ async fn flush_batch(
     // gc() calls below (which acquire the same per-inode locks) can proceed.
     drop(_staging_guards);
 
-    if upload_results.is_empty() {
+    if upload_results.is_empty() && metadata_items.is_empty() {
         return;
     }
 
@@ -549,6 +574,13 @@ async fn flush_batch(
         }
     }
 
+    for item in &metadata_items {
+        ops.push(BatchOp::update_metadata(
+            item.full_path.clone(),
+            item.mtime,
+            item.mode.flatten(),
+        ));
+    }
     ops.append(&mut delete_ops);
 
     if ops.is_empty() {
@@ -584,6 +616,12 @@ async fn flush_batch(
                     file_info.file_size().expect("upload returned XetFileInfo without size"),
                     item.dirty_generation,
                 );
+                entry.committed_metadata(Some(item.mtime), Some(item.mode));
+            }
+        }
+        for item in &metadata_items {
+            if let Some(entry) = inode_table.get_mut(item.ino) {
+                entry.committed_metadata(item.mtime, item.mode);
             }
         }
     }
@@ -593,7 +631,10 @@ async fn flush_batch(
     let changed_count = unchanged.iter().filter(|u| !**u).count();
     let unchanged_count = unchanged.len() - changed_count;
     info!(
-        "Batch flush completed: {} file(s) committed, {} unchanged, {} staging file(s) reclaimed",
-        changed_count, unchanged_count, gc_count
+        "Batch flush completed: {} file(s) committed, {} metadata update(s), {} unchanged, {} staging file(s) reclaimed",
+        changed_count,
+        metadata_items.len(),
+        unchanged_count,
+        gc_count
     );
 }

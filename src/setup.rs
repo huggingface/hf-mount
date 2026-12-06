@@ -140,10 +140,11 @@ pub struct MountOptions {
     #[arg(long, default_value = "0755", value_parser = parse_mode)]
     pub dir_mode: u16,
 
-    /// Permission bits (octal) reported for files listed from the remote.
-    /// Entries created through the mount keep the mode they were created with.
-    #[arg(long, default_value = "0644", value_parser = parse_mode)]
-    pub file_mode: u16,
+    /// Permission bits (octal) reported for files without a stored mode
+    /// (default 0644). When passed, also added to every file's own mode, so
+    /// e.g. 0666 keeps all files writable by any local user.
+    #[arg(long, value_parser = parse_mode)]
+    pub file_mode: Option<u16>,
 
     /// Mount in read-only mode (no writes allowed)
     #[arg(long, default_value_t = false)]
@@ -702,7 +703,7 @@ pub fn build_with_runtime(
          poll_listing_concurrency={} live_follow={} metadata_ttl={}ms negative_ttl={}ms \
          cache_dir={:?} cache_size={} no_disk_cache={} cache_mode={:?} max_staging_size={} max_threads={} \
          flush_debounce={}ms flush_max_batch={}ms read_fetch_timeout={}ms read_ahead={}MiB uid={} gid={} \
-         dir_mode={:04o} file_mode={:04o} filter_os_files={}",
+         dir_mode={:04o} file_mode={} filter_os_files={}",
         advanced_writes,
         options.overlay,
         remote_read_only,
@@ -725,7 +726,9 @@ pub fn build_with_runtime(
         uid,
         gid,
         options.dir_mode,
-        options.file_mode,
+        options
+            .file_mode
+            .map_or_else(|| "default".to_string(), |mode| format!("{mode:04o}")),
         !options.no_filter_os_files,
     );
 

@@ -44,11 +44,14 @@ pub struct FollowChange {
     /// ISO8601 upload instant; present on every add and re-upload.
     #[serde(default)]
     pub uploaded_at: Option<String>,
-    /// ISO8601 client-provided mtime. Explicitly `null` (deserialized to
-    /// `None`, same as absent) when a re-upload cleared it — callers fall
-    /// back to `uploaded_at`.
+    /// ISO8601 client-provided mtime: `None` = unchanged (absent),
+    /// `Some(None)` = cleared by a re-upload (explicit `null`, callers fall
+    /// back to `uploaded_at`), `Some(Some(t))` = set.
+    #[serde(default, deserialize_with = "present")]
+    pub mtime: Option<Option<String>>,
+    /// Sub-millisecond remainder of `mtime`.
     #[serde(default)]
-    pub mtime: Option<String>,
+    pub mtime_nanos: Option<u32>,
     /// Stored POSIX `st_mode`: `None` = unchanged (absent), `Some(None)` =
     /// cleared by a re-upload (explicit `null`), `Some(Some(m))` = set.
     #[serde(default, deserialize_with = "present")]
@@ -359,7 +362,7 @@ mod tests {
                 {"path":"a/b.txt","op":"add","size":42,"xetHash":"h1","uploadedAt":"2026-05-01T00:00:00Z"},
                 {"path":"a/c.txt","op":"update","uploadedAt":"2026-05-01T00:00:01Z","mtime":null,"mtimeNanos":null,"mode":null},
                 {"path":"old.txt","op":"delete"},
-                {"path":"a/run.sh","op":"update","mode":33261}
+                {"path":"a/run.sh","op":"update","mode":33261,"mtime":"2026-05-01T00:00:02.500Z","mtimeNanos":7}
             ]}"#
             .into(),
         };
@@ -371,15 +374,17 @@ mod tests {
         assert_eq!(changes[0].op, FollowOp::Add);
         assert_eq!(changes[0].size, Some(42));
         assert_eq!(changes[0].xet_hash.as_deref(), Some("h1"));
-        // Update with only uploadedAt: everything else is None (null == absent).
         assert_eq!(changes[1].op, FollowOp::Update);
         assert_eq!(changes[1].size, None);
-        assert_eq!(changes[1].mtime, None);
-        // `mode` distinguishes absent (unchanged) from null (cleared).
+        // `mtime` and `mode` distinguish absent (unchanged) from null (cleared).
+        assert_eq!(changes[0].mtime, None);
+        assert_eq!(changes[1].mtime, Some(None));
         assert_eq!(changes[0].mode, None);
         assert_eq!(changes[1].mode, Some(None));
         assert_eq!(changes[2].op, FollowOp::Delete);
         assert_eq!(changes[3].mode, Some(Some(0o100755)));
+        assert_eq!(changes[3].mtime, Some(Some("2026-05-01T00:00:02.500Z".to_string())));
+        assert_eq!(changes[3].mtime_nanos, Some(7));
     }
 
     #[test]

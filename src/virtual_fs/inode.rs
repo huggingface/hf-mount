@@ -23,9 +23,13 @@ pub const S_IFMT: u32 = 0o170000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFLNK: u32 = 0o120000;
 
+/// Permission bits kept on the Hub. Setuid, setgid and sticky stay local, like
+/// ownership: any bucket writer could otherwise publish a setuid binary.
+const STORED_PERM_MASK: u32 = 0o777;
+
 /// Permission bits of a stored `st_mode`.
 pub fn perm_bits(mode: Option<u32>) -> Option<u16> {
-    mode.map(|m| (m & 0o7777) as u16)
+    mode.map(|m| (m & STORED_PERM_MASK) as u16)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +127,10 @@ pub struct FileSnapshot {
     pub xet_hash: Option<String>,
     pub etag: Option<String>,
     pub size: u64,
+    pub mtime: SystemTime,
+    /// Stored permission bits, as the Hub keeps them.
     pub stored_perm: Option<u16>,
+    /// Local writes or a mode/mtime change not flushed yet.
     pub dirty: bool,
 }
 
@@ -144,9 +151,11 @@ pub struct InodeEntry {
     /// by create/chmod and sent with the next upload) instead of the
     /// mount-wide `--file-mode`.
     pub mode_stored: bool,
-    /// Mode or mtime changed while content was dirty (advanced writes): the
-    /// next flush must commit even if the content hash is unchanged.
-    pub meta_dirty: bool,
+    /// A local chmod / mtime change the Hub doesn't have yet: committed with
+    /// the next upload, or alone (`updateMetadata`) for a clean file. Remote
+    /// reports leave the entry alone until then.
+    pub mode_dirty: bool,
+    pub mtime_dirty: bool,
     pub uid: u32,
     pub gid: u32,
     pub atime: SystemTime,
@@ -272,10 +281,59 @@ impl InodeEntry {
     /// entry (omitting it clears the stored mode): always set for symlinks,
     /// for files only when they have their own mode.
     pub fn stored_mode(&self) -> Option<u32> {
+        let perm = |perm: u16| perm as u32 & STORED_PERM_MASK;
         match self.kind {
-            InodeKind::Symlink => Some(S_IFLNK | self.stored_perm().unwrap_or(0o777) as u32),
-            InodeKind::File => self.stored_perm().map(|perm| S_IFREG | perm as u32),
+            InodeKind::Symlink => Some(S_IFLNK | perm(self.stored_perm().unwrap_or(0o777))),
+            InodeKind::File => self.stored_perm().map(|p| S_IFREG | perm(p)),
             InodeKind::Directory => None,
+        }
+    }
+
+    /// A local mode or mtime change is not on the Hub yet.
+    pub fn meta_dirty(&self) -> bool {
+        self.mode_dirty || self.mtime_dirty
+    }
+
+    /// Whether a remote report may change this entry's mode and mtime alone
+    /// (its content unchanged). Not while a local change is pending, nor
+    /// within `RECENT_COMMIT_TTL` of this mount's last commit: a HEAD, a
+    /// listing or a live-follow report sent before that commit can arrive
+    /// after it and would roll it back (and the next upload would write the
+    /// stale value back to the Hub). A real remote change applies on the next
+    /// poll or HEAD after the window.
+    pub fn accepts_remote_metadata(&self) -> bool {
+        !self.meta_dirty()
+            && self
+                .recent_commits
+                .as_deref()
+                .is_none_or(|(at, _)| at.elapsed() >= RECENT_COMMIT_TTL)
+    }
+
+    /// A commit sent this mtime and/or mode (`Some(None)`: no stored mode):
+    /// clear the dirty flags they settle, unless a newer local change
+    /// replaced them meanwhile.
+    pub fn committed_metadata(&mut self, mtime: Option<SystemTime>, mode: Option<Option<u32>>) {
+        if mtime.is_some_and(|m| m == self.mtime) {
+            self.mtime_dirty = false;
+        }
+        if mode.is_some_and(|m| m == self.stored_mode()) {
+            self.mode_dirty = false;
+        }
+        self.note_own_commit(None);
+    }
+
+    /// Record a commit of this mount for the file (and its content hash, if
+    /// it sent one), see `recent_commits`.
+    fn note_own_commit(&mut self, hash: Option<&str>) {
+        let recent = self
+            .recent_commits
+            .get_or_insert_with(|| Box::new((Instant::now(), Vec::new())));
+        if recent.0.elapsed() >= RECENT_COMMIT_TTL {
+            recent.1.clear();
+        }
+        recent.0 = Instant::now();
+        if let Some(hash) = hash {
+            recent.1.push(hash.to_string());
         }
     }
 
@@ -320,14 +378,7 @@ impl InodeEntry {
         // Recorded even when a newer write superseded this one: the commit
         // reached the Hub, so its report may still arrive. The list restarts
         // after a quiet `RECENT_COMMIT_TTL`, which bounds it.
-        let recent = self
-            .recent_commits
-            .get_or_insert_with(|| Box::new((Instant::now(), Vec::new())));
-        if recent.0.elapsed() >= RECENT_COMMIT_TTL {
-            recent.1.clear();
-        }
-        recent.0 = Instant::now();
-        recent.1.push(hash.to_string());
+        self.note_own_commit(Some(hash));
         if self.clear_dirty_if(dirty_generation) {
             // Only update metadata when the generation matches. A concurrent
             // writer may have advanced the generation with newer content;
@@ -338,7 +389,6 @@ impl InodeEntry {
             self.staging_is_current = true;
             self.size = size;
             self.pending_deletes.clear();
-            self.meta_dirty = false;
         }
         // `mtime` was committed as-is (last write or explicit setattr).
         self.ctime = SystemTime::now();
@@ -402,7 +452,8 @@ impl InodeTable {
             mtime: UNIX_EPOCH,
             mode: 0o755,
             mode_stored: false,
-            meta_dirty: false,
+            mode_dirty: false,
+            mtime_dirty: false,
             uid: 0,
             gid: 0,
             atime: UNIX_EPOCH,
@@ -529,7 +580,7 @@ impl InodeTable {
     }
 
     /// Return up to `max` oldest-touched file inodes eligible for eviction
-    /// (regular files with `nlink > 0`, clean, no pending renames). The
+    /// (files and symlinks with `nlink > 0`, clean, no pending renames). The
     /// caller hands these `(parent, name)` pairs to `inval_entry`; the
     /// kernel drops its dentry, `forget()` fires, and `evict_if_safe`
     /// reclaims the inode.
@@ -547,9 +598,10 @@ impl InodeTable {
         // remains is the `max` oldest.
         let mut heap: BinaryHeap<(u64, u64)> = BinaryHeap::with_capacity(max + 1);
         for e in self.inodes.values() {
-            if e.kind != InodeKind::File
+            if e.kind == InodeKind::Directory
                 || e.nlink == 0
                 || e.is_dirty()
+                || e.meta_dirty()
                 || !e.pending_deletes.is_empty()
                 || e.eviction.open_handles.load(Ordering::Relaxed) > 0
             {
@@ -578,7 +630,7 @@ impl InodeTable {
             .inodes
             .values()
             .filter(|e| {
-                e.kind == InodeKind::File
+                e.kind != InodeKind::Directory
                     && e.nlink > 0
                     && !e.is_dirty()
                     && e.pending_deletes.is_empty()
@@ -592,7 +644,7 @@ impl InodeTable {
 
     /// Evict a file inode from the table if it's safe to do so. Returns true
     /// if evicted. Mirrors mountpoint-s3's forget-driven eviction: only files
-    /// (directories hold children_loaded state we can't easily restore),
+    /// and symlinks (directories hold children_loaded state we can't easily restore),
     /// only when the kernel has fully released the dentry (`nlookup == 0`),
     /// only when there's no unflushed data (`!is_dirty`) and no pending
     /// rename-delete (`pending_deletes.is_empty`).
@@ -605,7 +657,7 @@ impl InodeTable {
     /// re-materializes the inode.
     pub(crate) fn evict_if_safe(&mut self, ino: u64) -> bool {
         let should_evict = self.inodes.get(&ino).is_some_and(|e| {
-            e.kind == InodeKind::File
+            e.kind != InodeKind::Directory
                 && e.eviction.nlookup.load(Ordering::Relaxed) == 0
                 && !self.is_held_locally(e)
                 && e.pending_deletes.is_empty()
@@ -640,7 +692,7 @@ impl InodeTable {
         let mut by_parent: HashMap<u64, HashSet<u64>> = HashMap::new();
         for &ino in inos {
             let eligible = self.inodes.get(&ino).is_some_and(|e| {
-                e.kind == InodeKind::File
+                e.kind != InodeKind::Directory
                     && e.eviction.nlookup.load(Ordering::Relaxed) == 0
                     && e.eviction.open_handles.load(Ordering::Relaxed) == 0
                     && !self.is_held_locally(e)
@@ -745,7 +797,8 @@ impl InodeTable {
             mtime,
             mode,
             mode_stored: false,
-            meta_dirty: false,
+            mode_dirty: false,
+            mtime_dirty: false,
             uid,
             gid,
             atime: mtime,
@@ -798,11 +851,12 @@ impl InodeTable {
         self.path_to_inode.insert(Arc::from(path), inode);
     }
 
-    /// Return inodes of all dirty files (excludes symlinks — they have no content to flush).
+    /// Return inodes of all files and symlinks with something to flush:
+    /// content, or a mode/mtime change alone.
     pub fn dirty_inos(&self) -> Vec<u64> {
         self.inodes
             .values()
-            .filter(|e| e.kind == InodeKind::File && e.is_dirty() && e.nlink > 0)
+            .filter(|e| e.kind != InodeKind::Directory && (e.is_dirty() || e.meta_dirty()) && e.nlink > 0)
             .map(|e| e.inode)
             .collect()
     }
@@ -819,44 +873,51 @@ impl InodeTable {
                 xet_hash: e.xet_hash.clone(),
                 etag: e.etag.clone(),
                 size: e.size,
-                stored_perm: e.stored_perm(),
-                dirty: e.is_dirty(),
+                mtime: e.mtime,
+                stored_perm: perm_bits(e.stored_mode()),
+                dirty: e.is_dirty() || e.meta_dirty(),
             })
             .collect()
     }
 
     /// Update remote file metadata (only if not dirty). Returns true if updated.
-    /// `mode` is the remote stored `st_mode`; callers handle a kind change
-    /// (file ↔ symlink) by replacing the inode instead.
+    /// `mode` is the remote stored `st_mode` and `new_mtime` its mtime (`None`
+    /// keeps the current one); they apply alone only per
+    /// `accepts_remote_metadata`. Callers handle a kind change (file ↔
+    /// symlink) by replacing the inode instead.
     pub fn update_remote_file(
         &mut self,
         ino: u64,
         new_hash: Option<String>,
         new_etag: Option<String>,
         new_size: u64,
-        new_mtime: SystemTime,
+        new_mtime: Option<SystemTime>,
         mode: Option<u32>,
     ) -> bool {
         if !self.accepts_remote(ino, new_hash.as_deref()) {
             return false;
         }
-        if let Some(entry) = self.inodes.get_mut(&ino) {
-            if (&entry.xet_hash, &entry.etag, entry.size) != (&new_hash, &new_etag, new_size) {
-                // Remote moved under us; the staging cache (if any) no longer
-                // matches xet_hash. An in-flight download observes this under
-                // its post-check and won't re-flag the cache.
-                entry.staging_is_current = false;
-                entry.symlink_target = None;
-            }
-            entry.xet_hash = new_hash;
-            entry.etag = new_etag;
-            entry.size = new_size;
-            entry.mtime = new_mtime;
-            entry.set_stored_mode(mode);
-            true
-        } else {
-            false
+        let Some(entry) = self.inodes.get_mut(&ino) else {
+            return false;
+        };
+        let content_changed = (&entry.xet_hash, &entry.etag, entry.size) != (&new_hash, &new_etag, new_size);
+        if content_changed {
+            // Remote moved under us; the staging cache (if any) no longer
+            // matches xet_hash. An in-flight download observes this under
+            // its post-check and won't re-flag the cache.
+            entry.staging_is_current = false;
+            entry.symlink_target = None;
+        } else if !entry.accepts_remote_metadata() {
+            return false;
         }
+        entry.xet_hash = new_hash;
+        entry.etag = new_etag;
+        entry.size = new_size;
+        if let Some(mtime) = new_mtime {
+            entry.mtime = mtime;
+        }
+        entry.set_stored_mode(mode);
+        true
     }
 
     pub fn add_rename(&mut self, old_path: String, new_path: String) {
@@ -876,9 +937,9 @@ impl InodeTable {
     }
 
     /// Whether remote state must leave `entry` alone: it holds local writes
-    /// not flushed yet, or a rename in flight moves it.
+    /// or a mode/mtime change not flushed yet, or a rename in flight moves it.
     pub fn is_held_locally(&self, entry: &InodeEntry) -> bool {
-        entry.is_dirty() || self.in_rename(&entry.full_path)
+        entry.is_dirty() || entry.meta_dirty() || self.in_rename(&entry.full_path)
     }
 
     /// Whether a remote report of `ino` with `hash` may change it.
@@ -991,7 +1052,8 @@ impl InodeTable {
     /// Merge a partial remote metadata update into a materialized file:
     /// `None` fields keep their current value (`mode: Some(None)` clears the
     /// stored mode; callers handle a file ↔ symlink change). Skips dirty files (local
-    /// writes win until flushed). Returns true if applied.
+    /// writes win until flushed); a mode/mtime change alone applies per
+    /// `accepts_remote_metadata`. Returns true if applied.
     pub fn merge_remote_file(
         &mut self,
         ino: u64,
@@ -1006,6 +1068,11 @@ impl InodeTable {
         let Some(entry) = self.inodes.get_mut(&ino) else {
             return false;
         };
+        let content_changed =
+            hash.as_ref().is_some_and(|h| entry.xet_hash.as_ref() != Some(h)) || size.is_some_and(|s| s != entry.size);
+        if !content_changed && !entry.accepts_remote_metadata() {
+            return false;
+        }
         if let Some(hash) = hash {
             if entry.xet_hash.as_deref() != Some(hash.as_str()) {
                 entry.symlink_target = None;
@@ -1753,7 +1820,14 @@ mod tests {
         let new_mtime = UNIX_EPOCH + std::time::Duration::from_secs(1000);
 
         // Update succeeds on non-dirty file
-        assert!(table.update_remote_file(ino, Some("new_hash".to_string()), None, 200, new_mtime, Some(0o100750)));
+        assert!(table.update_remote_file(
+            ino,
+            Some("new_hash".to_string()),
+            None,
+            200,
+            Some(new_mtime),
+            Some(0o100750)
+        ));
         let entry = table.get(ino).unwrap();
         assert_eq!(entry.xet_hash, Some("new_hash".to_string()));
         assert_eq!(entry.size, 200);
@@ -1762,17 +1836,17 @@ mod tests {
         assert_eq!(entry.stored_mode(), Some(0o100750));
 
         // A cleared remote mode falls back to the mount default.
-        assert!(table.update_remote_file(ino, Some("new_hash".to_string()), None, 200, new_mtime, None));
+        assert!(table.update_remote_file(ino, Some("new_hash".to_string()), None, 200, Some(new_mtime), None));
         assert_eq!(table.get(ino).unwrap().stored_perm(), None);
         assert_eq!(table.get(ino).unwrap().stored_mode(), None);
 
         // Mark dirty — update should fail
         table.get_mut(ino).unwrap().set_dirty();
-        assert!(!table.update_remote_file(ino, Some("ignored".to_string()), None, 999, UNIX_EPOCH, None));
+        assert!(!table.update_remote_file(ino, Some("ignored".to_string()), None, 999, Some(UNIX_EPOCH), None));
         assert_eq!(table.get(ino).unwrap().size, 200, "dirty file should not be updated");
 
         // Non-existent inode
-        assert!(!table.update_remote_file(9999, None, None, 0, UNIX_EPOCH, None));
+        assert!(!table.update_remote_file(9999, None, None, 0, Some(UNIX_EPOCH), None));
     }
 
     #[test]
@@ -2566,6 +2640,37 @@ mod tests {
             table.get(ino).is_some(),
             "entry must survive when kernel still holds dentry"
         );
+    }
+
+    /// Clean symlinks are evicted like files (their target is fetched again
+    /// on readlink); an entry with a local mode or mtime not on the Hub yet
+    /// is not.
+    #[test]
+    fn test_eviction_takes_symlinks_and_keeps_pending_metadata() {
+        let mut table = InodeTable::new(false);
+        let insert = |table: &mut InodeTable, name: &str, kind| {
+            table.insert(
+                ROOT_INODE,
+                name.to_string(),
+                name.to_string(),
+                kind,
+                10,
+                UNIX_EPOCH,
+                Some("h".to_string()),
+                0o777,
+                0,
+                0,
+            )
+        };
+        let link = insert(&mut table, "link", InodeKind::Symlink);
+        let chmodded = insert(&mut table, "f.txt", InodeKind::File);
+        table.get_mut(chmodded).unwrap().mode_dirty = true;
+
+        let candidates: Vec<u64> = table.lru_candidates(10).into_iter().map(|(ino, ..)| ino).collect();
+        assert_eq!(candidates, vec![link]);
+        assert_eq!(table.staging_gc_candidates().len(), 2, "staging GC ignores metadata");
+        assert!(!table.evict_if_safe(chmodded));
+        assert!(table.evict_if_safe(link));
     }
 
     #[test]
