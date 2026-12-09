@@ -84,8 +84,8 @@ impl EvictionState {
     pub(crate) fn drop_nlookup(&self, n: u64) -> bool {
         let prev = self
             .nlookup
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(n)))
-            .expect("fetch_update closure always returns Some");
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(n)))
+            .expect("try_update closure always returns Some");
         // A forget(n) larger than the current count is a kernel- or us-side
         // protocol bug. Surface it in debug builds without crashing prod.
         debug_assert!(n <= prev, "drop_nlookup({n}) exceeded current {prev}");

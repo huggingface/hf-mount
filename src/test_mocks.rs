@@ -22,7 +22,17 @@ pub struct MockHub {
     head_responses: Mutex<HashMap<String, Option<HeadFileInfo>>>,
     pub batch_log: Mutex<Vec<Vec<BatchOp>>>,
     batch_fail_count: AtomicU32,
+    /// HTTP status injected by `fail_batch_with_status` (0 = generic failure).
+    batch_fail_status: AtomicU32,
     batch_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// One-shot gate: the next `batch_operations` call signals `entered`, then
+    /// awaits `release` before doing anything else.
+    batch_gate: Mutex<Option<BatchGate>>,
+    /// One-shot gate: the next `batch_operations` call signals `reached` before
+    /// applying `ops`, then awaits `release`. Unlike `batch_gate` (which fires
+    /// once the request is already in flight) this lets a test act in the
+    /// window between the caller marking its work and the Hub seeing it.
+    batch_presend_gate: Mutex<Option<BatchGate>>,
     /// HTTP status for the next list_tree failure.
     list_tree_fail_status: Mutex<Option<u16>>,
     /// HTTP status for the next head_file failure (used with head_fail).
@@ -60,7 +70,10 @@ impl MockHub {
             head_responses: Mutex::new(HashMap::new()),
             batch_log: Mutex::new(Vec::new()),
             batch_fail_count: AtomicU32::new(0),
+            batch_fail_status: AtomicU32::new(0),
             batch_barrier: Mutex::new(None),
+            batch_gate: Mutex::new(None),
+            batch_presend_gate: Mutex::new(None),
             list_tree_fail_status: Mutex::new(None),
             head_fail_status: Mutex::new(None),
             head_fail: AtomicBool::new(false),
@@ -135,7 +148,20 @@ impl MockHub {
     }
 
     pub fn fail_next_batch(&self, n: u32) {
+        self.batch_fail_status.store(0, Ordering::SeqCst);
         self.batch_fail_count.store(n, Ordering::SeqCst);
+    }
+
+    /// Make the next `n` batch calls fail with the given HTTP status (e.g. 403
+    /// for a permanent error, 503 for a transient one).
+    pub fn fail_batch_with_status(&self, status: u16, n: u32) {
+        self.batch_fail_status.store(status as u32, Ordering::SeqCst);
+        self.batch_fail_count.store(n, Ordering::SeqCst);
+    }
+
+    /// Clear any scripted batch failures so subsequent calls succeed.
+    pub fn allow_batches(&self) {
+        self.batch_fail_count.store(0, Ordering::SeqCst);
     }
 
     pub fn fail_next_head(&self) {
@@ -181,6 +207,30 @@ impl MockHub {
 
     pub fn set_batch_barrier(&self, barrier: Arc<tokio::sync::Barrier>) {
         *self.batch_barrier.lock().unwrap() = Some(barrier);
+    }
+
+    /// Pause the next `batch_operations` call between entering and answering.
+    pub fn install_batch_gate(&self) -> BatchGate {
+        let gate = BatchGate {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            entered_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        *self.batch_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// Pause the next `batch_operations` call before it applies `ops`.
+    pub fn install_presend_gate(&self) -> BatchGate {
+        let gate = BatchGate {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            entered_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        *self.batch_presend_gate.lock().unwrap() = Some(gate.clone());
+        gate
     }
 
     pub fn take_batch_log(&self) -> Vec<Vec<BatchOp>> {
@@ -295,6 +345,37 @@ impl HubOps for MockHub {
     }
 
     async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()> {
+        // Pre-send gate: pause *before* the request is applied, so a test can
+        // drive the window between the queue marking a path in flight and the
+        // Hub seeing it. (The `batch_gate` below signals once the call is
+        // inside `batch_operations`, which is already too late for that.)
+        let pre = self.batch_presend_gate.lock().unwrap().take();
+        if let Some(gate) = pre {
+            gate.signal_entered();
+            if !gate.is_released() {
+                // Arm before the second check, so a `release()` in between is
+                // not lost.
+                let released = gate.release.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                if !gate.is_released() {
+                    released.await;
+                }
+            }
+        }
+        // One-shot gate: tell the test the call is in flight, then wait for it.
+        let gate = self.batch_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            // Arm the release future before signalling entry, so a fast
+            // `release()` cannot slip in between.
+            let released = gate.release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            gate.signal_entered();
+            if !gate.is_released() {
+                released.await;
+            }
+        }
         // Await barrier if set (for TOCTOU tests)
         let barrier = self.batch_barrier.lock().unwrap().clone();
         if let Some(b) = barrier {
@@ -304,7 +385,12 @@ impl HubOps for MockHub {
         let prev = self.batch_fail_count.load(Ordering::SeqCst);
         if prev > 0 {
             self.batch_fail_count.fetch_sub(1, Ordering::SeqCst);
-            return Err(Error::hub("mock batch_operations failure"));
+            let status = self.batch_fail_status.load(Ordering::SeqCst);
+            return Err(if status == 0 {
+                Error::hub("mock batch_operations failure")
+            } else {
+                Error::hub_status(status as u16, "mock batch_operations failure")
+            });
         }
         self.batch_log.lock().unwrap().push(ops.to_vec());
         Ok(())
@@ -391,6 +477,10 @@ pub struct MockXet {
     pub next_hash: AtomicU64,
     writer_create_fail: AtomicBool,
     upload_fail: AtomicBool,
+    /// Count of `upload_files` calls, and how many may succeed before every
+    /// later call fails (`None` = never fail).
+    pub uploads_seen: AtomicU64,
+    upload_fail_after: Mutex<Option<u64>>,
     download_fail: AtomicBool,
     writer_fail_after: AtomicU64,
     /// Number of range download calls that should fail before succeeding.
@@ -424,6 +514,58 @@ pub struct MockXet {
     pub uploads_inflight: AtomicU32,
 }
 
+/// One-shot synchronization handle: the next `batch_operations` call signals
+/// `entered`, then awaits `release`. Unlike a 1-party `Barrier`, the request
+/// stays in flight until the test releases it, so a `drain` racing it can be
+/// shown to block.
+#[derive(Clone)]
+pub struct BatchGate {
+    /// Signalled by the Hub call when it arrives.
+    pub entered: Arc<tokio::sync::Notify>,
+    /// Signalled by the test to let the Hub call proceed.
+    pub release: Arc<tokio::sync::Notify>,
+    // Stored permits: `notify_waiters` only reaches current waiters, so an
+    // edge that arrives *before* the other side's `notified()` future is
+    // polled would otherwise be lost and the test would hang.
+    entered_flag: Arc<std::sync::atomic::AtomicBool>,
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BatchGate {
+    /// Wait until the gated Hub call is inside `batch_operations`.
+    pub async fn wait_entered(&self) {
+        // Register before checking, so a concurrent signal is not missed.
+        let notified = self.entered.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.entered_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            notified.await;
+        }
+    }
+
+    /// Let the gated Hub call proceed (even if it has not waited yet).
+    pub fn release(&self) {
+        self.released.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+
+    /// Signal that the gated call arrived (stored, in case the waiter has not
+    /// registered yet).
+    fn signal_entered(&self) {
+        self.entered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.entered.notify_waiters();
+    }
+
+    /// [`Self::wait_entered`], named for the pre-send gate.
+    pub async fn wait_reached(&self) {
+        self.wait_entered().await;
+    }
+
+    fn is_released(&self) -> bool {
+        self.released.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// One-shot synchronization handle: the next `upload_files` call signals
 /// `entered`, then awaits `release` before proceeding.
 pub struct UploadGate {
@@ -438,6 +580,8 @@ impl MockXet {
             next_hash: AtomicU64::new(1),
             writer_create_fail: AtomicBool::new(false),
             upload_fail: AtomicBool::new(false),
+            uploads_seen: AtomicU64::new(0),
+            upload_fail_after: Mutex::new(None),
             download_fail: AtomicBool::new(false),
             writer_fail_after: AtomicU64::new(u64::MAX),
             range_fail_count: AtomicU32::new(0),
@@ -481,6 +625,11 @@ impl MockXet {
 
     pub fn fail_upload(&self) {
         self.upload_fail.store(true, Ordering::SeqCst);
+    }
+
+    /// Let `n` more `upload_files` calls succeed, then fail every later one.
+    pub fn fail_uploads_after(&self, n: u64) {
+        *self.upload_fail_after.lock().unwrap() = Some(n);
     }
 
     pub fn fail_writer_after(&self, bytes: u64) {
@@ -568,6 +717,7 @@ impl XetOps for MockXet {
     }
 
     async fn upload_files(&self, paths: &[&Path]) -> Result<Vec<XetFileInfo>> {
+        self.uploads_seen.fetch_add(1, Ordering::SeqCst);
         // Test gate: signal entry, then block until released. Lets tests
         // exercise races between an in-flight upload and concurrent
         // unlink/rename/truncate.
@@ -580,6 +730,14 @@ impl XetOps for MockXet {
         }
         if self.upload_fail.swap(false, Ordering::SeqCst) {
             return Err(Error::Xet("mock upload failure".into()));
+        }
+        {
+            let mut after = self.upload_fail_after.lock().unwrap();
+            match after.as_mut() {
+                Some(0) => return Err(Error::Xet("mock upload failure".into())),
+                Some(n) => *n -= 1,
+                None => {}
+            }
         }
         let mut results = Vec::new();
         for path in paths {

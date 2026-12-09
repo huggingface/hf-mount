@@ -325,7 +325,7 @@ impl ReadAheadBudget {
     /// bytes reserved.
     fn reserve(&self, bytes: u64) -> u64 {
         let mut reserved = 0;
-        let _ = self.held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+        let _ = self.held.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
             reserved = bytes.min(self.limit.saturating_sub(held));
             Some(held + reserved)
         });

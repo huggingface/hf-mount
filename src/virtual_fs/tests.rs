@@ -219,17 +219,19 @@ fn unlink_clean_file_with_open_handle_is_posix() {
 
         vfs.unlink(ROOT_INODE, "clean.txt").await.unwrap();
 
-        // Entry is gone, remote delete was sent, handle still open.
+        // Entry is gone; the remote delete is queued and drained by the
+        // background batcher. Handle stays open.
         {
             let inodes = vfs.inode_table.read().unwrap();
             assert!(inodes.lookup_child(ROOT_INODE, "clean.txt").is_none());
         }
+        vfs.delete_queue.drain().await;
         let logs = hub.take_batch_log();
         let has_delete = logs
             .iter()
             .flatten()
             .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "clean.txt"));
-        assert!(has_delete, "remote delete sent at unlink time");
+        assert!(has_delete, "remote delete sent after drain");
         assert!(vfs.has_open_handles(ino), "open handle survives the unlink");
 
         // The POSIX promise: the open handle still reads the content.
@@ -560,6 +562,89 @@ fn rename_cycle_detection() {
     });
 }
 
+/// `rm -rf dst && mv src dst` must still delete `dst/old`.
+///
+/// With `dst/old` unlinked and the old `dst` directory removed, `dst` exists
+/// only locally when `src` is renamed onto it. The rename re-adds `dst/new`
+/// and deletes `src/new`; it must NOT drop the pending delete for `dst/old`
+/// (the previous prefix cancel did, leaving that object on the Hub).
+#[test]
+fn rename_does_not_cancel_destination_files_it_does_not_recreate() {
+    let hub = MockHub::new();
+    hub.add_file("src/new", 10, Some("h_new"), None);
+    hub.add_file("dst/old", 10, Some("h_old"), None);
+    let xet = MockXet::new();
+    // Advanced mode: unlink queues the delete and removes the local entry, so
+    // `dst` is empty locally while its delete is still pending.
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let src = vfs.lookup(ROOT_INODE, "src").await.unwrap();
+        let dst = vfs.lookup(ROOT_INODE, "dst").await.unwrap();
+        vfs.lookup(src.ino, "new").await.unwrap();
+        vfs.lookup(dst.ino, "old").await.unwrap();
+
+        // `rm -rf dst`: unlink dst/old and leave the delete queued, then move
+        // src onto the now-empty dst.
+        vfs.unlink(dst.ino, "old").await.unwrap();
+        assert!(vfs.delete_queue.is_tombstoned("dst/old"));
+        vfs.rename(ROOT_INODE, "src", ROOT_INODE, "dst", false).await.unwrap();
+
+        vfs.delete_queue.drain().await;
+        let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+        let deleted = |path: &str| {
+            all_ops
+                .iter()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path: p } if p == path))
+        };
+        assert!(deleted("src/new"), "rename must delete the source path: {all_ops:?}");
+        assert!(!deleted("dst/new"), "the destination add must not be deleted");
+        assert!(
+            deleted("dst/old"),
+            "the old destination file must still be deleted: {all_ops:?}"
+        );
+    });
+}
+
+/// `rm a && mv b a` must re-create `a`: the pending delete for `a` has to be
+/// cancelled before the rename's add lands, not only in the local phase.
+#[test]
+fn rename_cancels_a_pending_delete_for_the_path_it_recreates() {
+    let hub = MockHub::new();
+    hub.add_file("a", 10, Some("h_a"), None);
+    hub.add_file("b", 20, Some("h_b"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+
+        // Queue (but do not flush) the delete of `a`, as `rm a` would.
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        assert!(q.is_tombstoned("a"));
+
+        vfs.rename(ROOT_INODE, "b", ROOT_INODE, "a", false).await.unwrap();
+        assert!(!q.is_tombstoned("a"), "the rename re-creates `a`");
+
+        q.flush_now().await;
+        let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+        assert!(
+            !all_ops
+                .iter()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "a")),
+            "the re-created path must not be deleted: {all_ops:?}"
+        );
+        assert!(
+            all_ops
+                .iter()
+                .any(|op| matches!(op, BatchOp::AddFile { path, .. } if path == "a")),
+            "the rename add must have been sent"
+        );
+    });
+}
+
 /// Renaming a dirty file (advanced mode) records old path in pending_deletes
 /// instead of sending immediate remote batch ops.
 #[test]
@@ -684,24 +769,71 @@ fn rename_replaces_destination() {
     });
 }
 
-/// Hub batch failure on unlink returns EIO but leaves the local inode intact.
+/// Streaming-mode `unlink` deletes synchronously, so a refused delete fails the
+/// unlink with the Hub's errno instead of "succeeding" and never landing. The
+/// file stays visible (the tombstone is dropped on failure).
 #[test]
-fn unlink_remote_fail_eio_local_untouched() {
+fn unlink_remote_fail_is_synchronous_and_keeps_the_file() {
     let hub = MockHub::new();
     hub.add_file("file.txt", 100, Some("hash1"), None);
     let xet = MockXet::new();
     let (rt, vfs) = vfs_simple(&hub, &xet);
 
     rt.block_on(async {
-        let attr = vfs.lookup(ROOT_INODE, "file.txt").await.unwrap();
-        let ino = attr.ino;
+        vfs.lookup(ROOT_INODE, "file.txt").await.unwrap();
 
-        hub.fail_next_batch(1);
-        let result = vfs.unlink(ROOT_INODE, "file.txt").await;
-        assert_eq!(result.unwrap_err(), libc::EIO);
+        hub.fail_batch_with_status(403, 1);
+        let err = vfs.unlink(ROOT_INODE, "file.txt").await.unwrap_err();
+        assert_eq!(err, libc::EACCES, "caller must see the Hub's refusal");
 
-        let inodes = vfs.inode_table.read().unwrap();
-        assert!(inodes.get(ino).is_some());
+        // The delete did not land: nothing is hidden and nothing is queued.
+        assert!(!vfs.delete_queue.is_tombstoned("file.txt"));
+        assert!(vfs.delete_queue.queued_paths_empty_for_test());
+        vfs.lookup(ROOT_INODE, "file.txt").await.unwrap();
+    });
+}
+
+/// A transient streaming delete failure maps to EAGAIN (retryable), not EIO.
+#[test]
+fn unlink_remote_transient_fail_is_eagain() {
+    let hub = MockHub::new();
+    hub.add_file("file.txt", 100, Some("hash1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "file.txt").await.unwrap();
+        hub.fail_batch_with_status(503, 1);
+        assert_eq!(vfs.unlink(ROOT_INODE, "file.txt").await.unwrap_err(), libc::EAGAIN);
+        vfs.lookup(ROOT_INODE, "file.txt").await.unwrap();
+    });
+}
+
+/// A queued delete makes the path a tombstone so a listing fetched before the
+/// delete landed cannot re-insert it (the resurrection the reviewer flagged).
+#[test]
+fn tombstoned_path_is_not_resurrected_by_a_stale_listing() {
+    let hub = MockHub::new();
+    hub.add_file("gone.txt", 10, Some("hash1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        // Load the root listing (materializes gone.txt).
+        vfs.lookup(ROOT_INODE, "gone.txt").await.unwrap();
+        vfs.unlink(ROOT_INODE, "gone.txt").await.unwrap();
+
+        // The Hub still lists the object (the batched delete has not landed).
+        // A lookup must not resurrect it while the tombstone is live.
+        let err = vfs.lookup(ROOT_INODE, "gone.txt").await.unwrap_err();
+        assert_eq!(err, libc::ENOENT);
+
+        // Re-creating the path cancels the tombstone, so it is usable again.
+        vfs.create(ROOT_INODE, "gone.txt", 0o644, 1000, 1000, Some(42))
+            .await
+            .unwrap();
+        assert!(!vfs.delete_queue.is_tombstoned("gone.txt"));
+        vfs.lookup(ROOT_INODE, "gone.txt").await.unwrap();
     });
 }
 
@@ -720,10 +852,12 @@ fn unlink_sends_remote_delete() {
         vfs.unlink(ROOT_INODE, "file.txt").await.unwrap();
 
         // Inode is gone locally.
-        let inodes = vfs.inode_table.read().unwrap();
-        assert!(inodes.get(ino).is_none());
-        drop(inodes);
+        {
+            let inodes = vfs.inode_table.read().unwrap();
+            assert!(inodes.get(ino).is_none());
+        }
 
+        vfs.delete_queue.drain().await;
         let logs = hub.take_batch_log();
         assert!(!logs.is_empty(), "delete should have been sent to remote");
     });
@@ -749,11 +883,13 @@ fn unlink_locally_created_file() {
 
         vfs.unlink(ROOT_INODE, "local.txt").await.unwrap();
 
-        let inodes = vfs.inode_table.read().unwrap();
-        assert!(inodes.get(ino).is_none());
-        drop(inodes);
+        {
+            let inodes = vfs.inode_table.read().unwrap();
+            assert!(inodes.get(ino).is_none());
+        }
 
-        // Verify a delete batch op was sent to Hub
+        // Verify a delete batch op was sent to Hub (drained from the batcher).
+        vfs.delete_queue.drain().await;
         let logs = hub.take_batch_log();
         assert!(!logs.is_empty(), "unlink should send batch delete");
         let has_delete = logs
@@ -987,6 +1123,45 @@ fn lookup_uses_head_not_list_tree() {
             pre_len + 1,
             "only the requested file should be materialized"
         );
+    });
+}
+
+/// Opening siblings in an unloaded directory never escalates into a full
+/// parent listing: each file resolves with a HEAD, so a large directory is not
+/// materialized by point lookups. `readdir` is the way to get the one listing
+/// that serves every sibling.
+#[test]
+fn lookup_of_many_siblings_never_lists_the_directory() {
+    let hub = MockHub::new();
+    for i in 0..20 {
+        hub.add_file(&format!("d/f_{i:02}.txt"), 10, Some(&format!("h{i}")), None);
+    }
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_with_metadata_ttl(&hub, &xet, Duration::from_secs(60));
+
+    rt.block_on(async {
+        let dir = vfs.lookup(ROOT_INODE, "d").await.unwrap();
+        let pre_list = hub.list_tree_call_count();
+        let pre_len = vfs.inode_table.read().unwrap().len();
+
+        for i in 0..20 {
+            vfs.lookup(dir.ino, &format!("f_{i:02}.txt")).await.unwrap();
+        }
+
+        assert_eq!(
+            hub.list_tree_call_count(),
+            pre_list,
+            "point lookups must not list the directory"
+        );
+        assert_eq!(
+            vfs.inode_table.read().unwrap().len(),
+            pre_len + 20,
+            "only the requested files are materialized"
+        );
+
+        // `readdir` is the explicit way to list once.
+        vfs.readdir(dir.ino).await.unwrap();
+        assert_eq!(hub.list_tree_call_count(), pre_list + 1);
     });
 }
 
@@ -4415,7 +4590,174 @@ fn read_no_short_read_at_buffer_boundary() {
 
 // ── shutdown ────────────────────────────────────────────────────────
 
-/// shutdown() with dirty files flushes them before completing.
+/// `drain` must not return while another flush has a batch in flight, however
+/// the two interleave.
+///
+/// The failure mode: shutdown observes "nothing in flight" and "queue empty" as
+/// two separate checks. A flush between them takes the retry out of the queue
+/// (so the queue reads empty) but has not marked its paths in flight yet, so
+/// shutdown concludes there is nothing left and returns while the Hub request is
+/// still on the wire — leaving a successfully `rm`'d object on the Hub.
+///
+/// This races a background retrying flush against `drain` and requires that at
+/// least one attempt reaches the Hub after the retry was picked up.
+#[test]
+fn drain_does_not_return_while_a_retry_is_being_sent() {
+    let hub = MockHub::new();
+    let q = super::flush::DeleteQueue::direct_with_grace(hub.clone(), Duration::from_secs(60));
+    let rt = new_runtime();
+
+    rt.block_on(async {
+        q.enqueue("a".to_string());
+        // First attempt is rejected, so the delete is queued again for `drain`.
+        hub.fail_batch_with_status(503, 1);
+
+        // Hold the batch that carries the retry, before the Hub applies it, and
+        // return from `drain` only after it is released.
+        let gate = hub.install_presend_gate();
+        let drain = tokio::spawn({
+            let q = q.clone();
+            async move { q.drain().await }
+        });
+        gate.wait_reached().await;
+
+        // The retry is on the wire: `drain` must not have returned yet.
+        assert!(
+            !drain.is_finished(),
+            "drain returned while the retry was still in flight"
+        );
+
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain did not return after the retry landed")
+            .unwrap();
+
+        let ops = all_ops(&hub.take_batch_log());
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "a")),
+            "the retried delete must land before shutdown returns: {ops:?}"
+        );
+    });
+}
+
+/// A `rm` in advanced mode returns success once the delete is *queued*. If the
+/// mount shuts down right after and the first batch is rejected (a 503), that
+/// queued delete is the last chance to land it: shutdown must retry, or the
+/// caller is told the file is gone while it stays on the Hub.
+///
+/// Regression: shutdown used to make a single `flush_deletes` attempt, which
+/// re-queued the delete and then exited without retrying.
+#[test]
+fn shutdown_retries_a_delete_the_hub_rejected() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        hub.add_file("a", 4, Some("h_a"), None);
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        // `rm a`: success, delete queued.
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+    });
+
+    // The first batch is rejected transiently; later attempts succeed.
+    hub.fail_batch_with_status(503, 1);
+    vfs.shutdown();
+
+    let ops = all_ops(&hub.take_batch_log());
+    let deletes = ops
+        .iter()
+        .filter(|op| matches!(op, BatchOp::DeleteFile { path } if path == "a"))
+        .count();
+    assert_eq!(
+        deletes, 1,
+        "shutdown must retry the rejected delete and land it exactly once: {ops:?}"
+    );
+}
+
+/// `drain` gives up after a bounded number of attempts instead of spinning
+/// against a Hub that keeps rejecting the batch: shutdown has a deadline.
+#[test]
+fn drain_gives_up_after_bounded_retries() {
+    let hub = MockHub::new();
+    let q = super::flush::DeleteQueue::direct_with_grace(hub.clone(), Duration::from_secs(60));
+    let rt = new_runtime();
+
+    rt.block_on(async {
+        q.enqueue("a".to_string());
+        // Always transient-fail: every attempt is rejected.
+        hub.fail_batch_with_status(503, 1000);
+
+        // Must return (not hang) rather than retry forever.
+        tokio::time::timeout(Duration::from_secs(5), q.drain())
+            .await
+            .expect("drain must give up on a permanently failing Hub");
+
+        let attempts = hub.take_batch_log().len();
+        assert_eq!(attempts, 0, "rejected batches are not logged");
+        // Still queued, for a later retry or an explicit give-up log.
+        assert!(q.queued_paths_for_test().iter().any(|p| p == "a"));
+    });
+}
+
+/// Several consecutive transient rejections during shutdown are still retried
+/// (up to the bound), so a brief Hub outage at teardown does not lose the delete.
+#[test]
+fn shutdown_retries_repeated_delete_rejections() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        hub.add_file("a", 4, Some("h_a"), None);
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+    });
+
+    // Two rejections: both drain attempts absorb them.
+    hub.fail_batch_with_status(503, 2);
+    vfs.shutdown();
+
+    let ops = all_ops(&hub.take_batch_log());
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, BatchOp::DeleteFile { path } if path == "a"))
+            .count(),
+        1,
+        "the delete must land once after the retries: {ops:?}"
+    );
+}
+
+/// Streaming mode routes through the same shutdown drain: a rejected delete is
+/// retried there too.
+#[test]
+fn shutdown_retries_a_rejected_streaming_delete() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        hub.add_file("a", 4, Some("h_a"), None);
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        // Queue the delete without sending it: advanced-mode `unlink` semantics
+        // are what the shutdown drain has to cover.
+        vfs.delete_queue.enqueue("a".to_string());
+    });
+
+    hub.fail_batch_with_status(503, 1);
+    vfs.shutdown();
+
+    let ops = all_ops(&hub.take_batch_log());
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "a")),
+        "streaming shutdown must retry the rejected delete: {ops:?}"
+    );
+}
+
+/// `shutdown()` with dirty files flushes them before completing.
 #[test]
 fn shutdown_flushes_dirty() {
     let hub = MockHub::new();
@@ -6068,6 +6410,53 @@ fn lru_keeps_inode_table_bounded_under_lookup_churn() {
 
 // ── Flush pipeline ─────────────────────────────────────────────────
 
+/// A failed chunk stops the batch from scheduling further uploads: the later
+/// chunks would keep the staging locks held for uploads whose results are
+/// discarded. (Test builds upload 2 files per chunk with 2 in flight, so 8
+/// files is 4 chunks.)
+#[test]
+fn upload_failure_stops_scheduling_later_chunks() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let mut opened = Vec::new();
+        for i in 0..8 {
+            let (attr, fh) = vfs
+                .create(ROOT_INODE, &format!("f_{i}.txt"), 0o644, 1000, 1000, Some(42))
+                .await
+                .unwrap();
+            write_blocking(&vfs, attr.ino, fh, 0, b"data").await.unwrap();
+            opened.push((attr.ino, fh));
+        }
+
+        // Every chunk fails from now on.
+        xet.fail_uploads_after(0);
+        let fm = vfs.flush_manager.as_ref().unwrap();
+        for (ino, _) in &opened {
+            fm.enqueue(*ino);
+        }
+
+        use std::sync::atomic::Ordering;
+        for _ in 0..100 {
+            if xet.uploads_seen.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seen_at_failure = xet.uploads_seen.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let seen_later = xet.uploads_seen.load(Ordering::SeqCst);
+
+        assert_eq!(seen_at_failure, 2, "both in-flight chunks upload before the failure");
+        assert_eq!(
+            seen_later, seen_at_failure,
+            "no chunk may be scheduled after the first failure (saw {seen_at_failure} -> {seen_later})"
+        );
+    });
+}
+
 /// Multiple enqueues for the same inode collapse to a single upload.
 #[test]
 fn flush_dedup_same_inode() {
@@ -6110,8 +6499,8 @@ fn flush_cancel_delete() {
 
     rt.block_on(async {
         let fm = vfs.flush_manager.as_ref().unwrap();
-        fm.enqueue_delete("old/path.txt".to_string());
-        fm.cancel_delete("old/path.txt");
+        fm.delete_queue_handle().enqueue("old/path.txt".to_string());
+        fm.delete_queue_handle().cancel("old/path.txt");
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
 
@@ -6124,64 +6513,1399 @@ fn flush_cancel_delete() {
     });
 }
 
+/// Cancelling one path must not cancel its siblings: each queued delete is
+/// independent.
 #[test]
-fn flush_cancel_delete_prefix() {
+fn flush_cancel_delete_leaves_siblings_queued() {
     let hub = MockHub::new();
     let xet = MockXet::new();
     let (rt, vfs) = vfs_advanced(&hub, &xet);
 
     rt.block_on(async {
         let fm = vfs.flush_manager.as_ref().unwrap();
-        fm.enqueue_delete("dir/a.txt".to_string());
-        fm.enqueue_delete("dir/b.txt".to_string());
-        fm.enqueue_delete("other.txt".to_string());
-        fm.cancel_delete_prefix("dir/");
+        let q = fm.delete_queue_handle();
+        q.enqueue("dir/a.txt".to_string());
+        q.enqueue("dir/b.txt".to_string());
+        fm.delete_queue_handle().cancel("dir/a.txt");
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
 
-        let logs = hub.take_batch_log();
-        let all_ops: Vec<&BatchOp> = logs.iter().flatten().collect();
-
-        let has_dir_delete = all_ops
-            .iter()
-            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path.starts_with("dir/")));
-        assert!(!has_dir_delete, "dir/ deletes should have been cancelled");
-
-        let has_other_delete = all_ops
-            .iter()
-            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "other.txt"));
-        assert!(has_other_delete, "other.txt delete should still be sent");
+        let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+        assert!(
+            !all_ops
+                .iter()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "dir/a.txt")),
+            "cancelled delete must not be sent"
+        );
+        assert!(
+            all_ops
+                .iter()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "dir/b.txt")),
+            "sibling delete must still be sent"
+        );
     });
 }
 
-/// A failed delete batch is re-queued and retried on the next flush cycle.
+/// A failed streaming `unlink` must not leave a retry behind: the caller saw
+/// EAGAIN and may rewrite + flush the path, and a background retry would then
+/// delete the new contents.
 #[test]
-fn flush_pending_deletes_requeue_on_failure() {
+fn failed_streaming_unlink_does_not_delete_a_later_write() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_old"), None);
+    let xet = MockXet::new();
+    xet.add_file("h_old", b"old!");
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        let ino = attr.ino;
+
+        // The delete is refused transiently: the caller must retry itself.
+        hub.fail_batch_with_status(503, 1);
+        assert_eq!(vfs.unlink(ROOT_INODE, "a").await.unwrap_err(), libc::EAGAIN);
+        assert!(!vfs.delete_queue.is_tombstoned("a"), "failure leaves no tombstone");
+        assert!(vfs.delete_queue.queued_paths_empty_for_test(), "and no retry");
+
+        // The caller rewrites the file and it commits.
+        let fh = vfs.open(ino, true, true, Some(42)).await.unwrap();
+        write_blocking(&vfs, ino, fh, 0, b"new").await.unwrap();
+        vfs.release(fh).await.unwrap();
+        hub.take_batch_log();
+
+        // Nothing may delete it afterwards.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        vfs.delete_queue.drain().await;
+        let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+        assert!(
+            !all_ops
+                .iter()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "a")),
+            "a failed unlink must not delete the rewritten file: {all_ops:?}"
+        );
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+    });
+}
+
+/// An advanced-mode delete already sent for `a` must finish before a rename
+/// re-adds `a`, or the Hub applies `delete a` after `add a`.
+#[test]
+fn rename_waits_for_an_in_flight_delete_of_the_destination() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 4, Some("h_b"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        // Pause the delete of `a` inside the Hub request.
+        let gate = hub.install_batch_gate();
+        let attempt = tokio::spawn({
+            let q = q.clone();
+            async move { q.flush_now().await }
+        });
+        gate.wait_entered().await;
+
+        // The rename must not complete while that delete is in flight.
+        let mut rename = Box::pin(vfs.rename(ROOT_INODE, "b", ROOT_INODE, "a", false));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut rename)
+                .await
+                .is_err(),
+            "rename must wait for the in-flight delete of its destination"
+        );
+
+        gate.release();
+        attempt.await.unwrap();
+        rename.await.unwrap();
+
+        let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+        // Order matters: the delete of `a` precedes the rename's add of `a`.
+        let del_a = all_ops
+            .iter()
+            .position(|op| matches!(op, BatchOp::DeleteFile { path } if path == "a"))
+            .expect("delete of a");
+        let add_a = all_ops
+            .iter()
+            .position(|op| matches!(op, BatchOp::AddFile { path, .. } if path == "a"))
+            .expect("add of a");
+        assert!(del_a < add_a, "delete a must land before add a: {all_ops:?}");
+    });
+}
+
+/// A batch must not send a path that was cancelled while the previous batch
+/// was in flight. Driven without the background loop, so the gate is consumed
+/// by this flush and not by the queue's debounce tick.
+#[test]
+fn cancelled_path_is_not_sent_by_a_later_chunk() {
+    let hub = MockHub::new();
+    let q = super::flush::DeleteQueue::direct_with_grace(hub.clone(), Duration::from_secs(60));
+    let rt = new_runtime();
+
+    rt.block_on(async {
+        // More than one chunk (DELETE_CHUNK_SIZE = 1000) so the second chunk is
+        // still unsent when the cancel happens.
+        for i in 0..1001 {
+            q.enqueue(format!("bulk/f_{i:04}"));
+        }
+        let gate = hub.install_batch_gate();
+        let attempt = tokio::spawn({
+            let q = q.clone();
+            async move { q.flush_now().await }
+        });
+        gate.wait_entered().await; // first chunk is in flight
+
+        // Cancel a path in the not-yet-sent second chunk.
+        q.cancel("bulk/f_1000");
+        gate.release();
+        attempt.await.unwrap();
+    });
+
+    let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+    assert!(
+        !all_ops
+            .iter()
+            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "bulk/f_1000")),
+        "a cancelled path must not be sent by a later chunk"
+    );
+    assert!(
+        all_ops
+            .iter()
+            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "bulk/f_0000")),
+        "the first chunk is still sent"
+    );
+}
+
+/// A path skipped out of an already-reserved batch is a *completion* for it:
+/// the flush clears its in-flight mark without sending a Hub call, so a settle
+/// parked on that path must be woken there. Otherwise a rename that reached
+/// `cancel_and_settle` while the batch was reserved sleeps forever on a delete
+/// that is never sent.
+///
+/// The reservation is the `flush` batch scope; after it, the tombstone is gone
+/// (a rename's `commit_settled` does that) and the chunk is reported through the
+/// same `record` path the flush uses. The waiter is genuinely parked, and
+/// nothing is sent, so only the skip's own wake can release it.
+#[test]
+fn skipping_a_cancelled_path_wakes_the_settle_waiting_on_it() {
+    let hub = MockHub::new();
+    let q = super::flush::DeleteQueue::direct_with_grace(hub.clone(), Duration::from_secs(60));
+    let rt = new_runtime();
+
+    rt.block_on(async {
+        q.enqueue("a".to_string());
+        let reserved = q.reserve_for_test();
+        assert_eq!(reserved.len(), 1, "the batch holds the only delete");
+
+        // A rename arriving now parks on `a`'s reserved delete.
+        let mut settle = tokio::spawn({
+            let q = q.clone();
+            async move { q.cancel_and_settle("a").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!settle.is_finished(), "the settle must wait on the in-flight delete");
+
+        // The delete is cancelled before its chunk is sent. Only the skip's
+        // report may clear the in-flight mark, and that same step must wake
+        // the parked settle: this is the reported hang.
+        q.cancel("a");
+        assert!(q.is_inflight_for_test("a"), "still reserved until the skip");
+        q.skip_for_test(&reserved);
+
+        tokio::time::timeout(Duration::from_secs(5), &mut settle)
+            .await
+            .expect("the settle waiting on a skipped path must be woken")
+            .expect("the settle task must not panic");
+        assert!(!q.is_inflight_for_test("a"), "the skip cleared the mark");
+    });
+
+    let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+    assert!(
+        !all_ops
+            .iter()
+            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "a")),
+        "the cancelled path must not be sent: {all_ops:?}"
+    );
+}
+
+/// `rm b && ln a b` in advanced mode: the delete of the link name must settle
+/// before the add, or the Hub applies `delete b` after `add b`.
+#[test]
+fn link_waits_for_an_in_flight_delete_of_the_link_name() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 4, Some("h_b"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let src = vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+        vfs.unlink(ROOT_INODE, "b").await.unwrap();
+
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        let gate = hub.install_batch_gate();
+        let attempt = tokio::spawn({
+            let q = q.clone();
+            async move { q.flush_now().await }
+        });
+        gate.wait_entered().await; // delete of "b" is in flight
+
+        let mut link = Box::pin(vfs.link(src.ino, ROOT_INODE, "b"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut link)
+                .await
+                .is_err(),
+            "link must wait for an in-flight delete of the link name"
+        );
+
+        gate.release();
+        attempt.await.unwrap();
+        link.await.unwrap();
+
+        let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+        let del_b = all_ops
+            .iter()
+            .position(|op| matches!(op, BatchOp::DeleteFile { path } if path == "b"))
+            .expect("delete of b");
+        let add_b = all_ops
+            .iter()
+            .position(|op| matches!(op, BatchOp::AddFile { path, .. } if path == "b"))
+            .expect("add of b");
+        assert!(del_b < add_b, "delete b must land before add b: {all_ops:?}");
+    });
+}
+
+/// The reviewer's case: `rm a` fully lands (tombstone confirmed, in its 60 s
+/// grace window), then `mv b a` re-creates `a` — a directory refresh must not
+/// drop it because of that confirmed tombstone.
+#[test]
+fn confirmed_tombstone_does_not_hide_the_renamed_replacement() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 4, Some("h_b"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+
+        // `rm a` lands: the tombstone is confirmed (grace window) and the Hub
+        // no longer lists "a".
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        q.flush_now().await;
+        assert!(!q.is_pending_delete("a"), "the delete is confirmed");
+        hub.remove_file("a");
+
+        // `mv b a`.
+        vfs.rename(ROOT_INODE, "b", ROOT_INODE, "a", false).await.unwrap();
+        assert!(!q.is_tombstoned("a"), "a confirmed tombstone must be cleared");
+
+        // The Hub lists the new "a" (the rename's add landed) and a refresh of
+        // the mount must keep it.
+        hub.add_file("a", 4, Some("h_b"), None);
+        {
+            let mut inodes = vfs.inode_table.write().unwrap();
+            inodes.invalidate_children(ROOT_INODE);
+        }
+        let names: Vec<String> = vfs
+            .readdir(ROOT_INODE)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.to_string())
+            .collect();
+        assert!(names.contains(&"a".to_string()), "renamed entry vanished: {names:?}");
+        let attr = vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        assert_eq!(attr.size, 4);
+    });
+}
+
+/// A rename that fails must keep the delete it settled: a pending delete is
+/// re-queued, and one that had already landed regains its grace window (so a
+/// stale listing cannot resurrect the removed object).
+#[test]
+fn failed_rename_restores_the_settled_delete_grace() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 4, Some("h_b"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+
+        // Confirm the delete of "a" so its tombstone is in the grace window.
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        q.flush_now().await;
+        assert!(q.is_tombstoned("a"));
+        assert!(!q.is_pending_delete("a"), "delete landed: grace window");
+
+        // The rename's remote call fails.
+        hub.fail_next_batch(1);
+        assert!(vfs.rename(ROOT_INODE, "b", ROOT_INODE, "a", false).await.is_err());
+
+        // The grace window is restored rather than dropped.
+        assert!(
+            q.is_tombstoned("a"),
+            "a settled confirmed tombstone must be restored on failure"
+        );
+        assert!(!q.is_pending_delete("a"));
+        assert!(
+            q.queued_paths_empty_for_test(),
+            "a delete that already landed must not be re-queued"
+        );
+    });
+}
+
+/// A delete that was already taken out of the queue and is in flight when the
+/// path is re-created must not be retried: the retry would delete the
+/// replacement file. The in-flight attempt itself cannot be recalled, but its
+/// `503` must not be re-queued.
+#[test]
+fn in_flight_delete_retry_does_not_delete_a_replacement() {
     let hub = MockHub::new();
     let xet = MockXet::new();
     let (rt, vfs) = vfs_advanced(&hub, &xet);
 
     rt.block_on(async {
-        let fm = vfs.flush_manager.as_ref().unwrap();
-        hub.fail_next_batch(1);
-        fm.enqueue_delete("retry/file.txt".to_string());
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        // The delete is refused transiently, so the queue wants to retry it.
+        hub.fail_batch_with_status(503, 1);
 
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        // First attempt errored — batch_log records nothing.
-        let logs = hub.take_batch_log();
-        assert!(logs.is_empty(), "first attempt should have failed, no batch log");
+        q.enqueue("race/file.txt".to_string());
 
-        // Re-queued path is sitting in pending_deletes but no WakeDeletes was
-        // sent; trigger a second cycle by enqueuing a dummy path.
-        fm.enqueue_delete("dummy_wake.txt".to_string());
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Hold the first attempt inside the Hub call.
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        hub.set_batch_barrier(barrier.clone());
+        let attempt = tokio::spawn({
+            let q = q.clone();
+            async move { q.flush_now().await }
+        });
+        barrier.wait().await;
 
-        let logs = hub.take_batch_log();
-        let has_retry = logs
-            .iter()
-            .flatten()
-            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "retry/file.txt"));
-        assert!(has_retry, "delete should succeed on retry after initial failure");
+        // The path is re-created while the delete request is in flight.
+        q.cancel("race/file.txt");
+        hub.set_batch_barrier(std::sync::Arc::new(tokio::sync::Barrier::new(1)));
+
+        attempt.await.unwrap();
+        // Retry without the debounce loop so the test is deterministic.
+        q.flush_now().await;
+
+        let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+        assert!(
+            !all_ops
+                .iter()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "race/file.txt")),
+            "the retry of a stale attempt must not delete the replacement: {all_ops:?}"
+        );
+        assert!(q.queued_paths_empty_for_test());
+        assert!(!q.is_tombstoned("race/file.txt"));
+    });
+}
+
+/// A transient delete failure in advanced mode retries on the queue's own
+/// background loop — no flush signal is needed.
+#[test]
+fn advanced_mode_transient_delete_retries_without_a_wake() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        // First attempt fails transiently (503), later attempts succeed.
+        hub.fail_batch_with_status(503, 1);
+        q.enqueue("retry/file.txt".to_string());
+
+        // No flush signal / no new enqueue: the queue's 5 s ticker must retry.
+        let mut landed = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let has = hub
+                .take_batch_log()
+                .iter()
+                .flatten()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "retry/file.txt"));
+            if has {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "transient delete must retry on the queue's own timer");
+    });
+}
+
+/// A confirmed tombstone expires after the grace period, so a listing no longer
+/// filters the path and another client's re-creation of it becomes visible
+/// again (no permanent black hole). The VFS-level "a live tombstone hides the
+/// path from a listing" half is covered by
+/// `tombstoned_path_is_not_resurrected_by_a_stale_listing`.
+#[test]
+fn tombstone_expires_after_grace() {
+    let hub = MockHub::new();
+    // Short grace so the test does not sleep 60 s.
+    let q = super::flush::DeleteQueue::direct_with_grace(hub, Duration::from_millis(150));
+    q.enqueue("phoenix.txt".to_string());
+    assert!(q.is_tombstoned("phoenix.txt"));
+    // A listing built now (snapshot) filters the path.
+    assert!(q.tombstones_snapshot().contains("phoenix.txt"));
+
+    // The grace starts when the delete is confirmed, not at enqueue.
+    let rt = new_runtime();
+    rt.block_on(q.flush_now());
+
+    std::thread::sleep(Duration::from_millis(250));
+    q.sweep_tombstones_now();
+    assert!(!q.is_tombstoned("phoenix.txt"), "tombstone must expire after the grace");
+    // A fresh listing no longer filters it: the path can reappear.
+    assert!(!q.tombstones_snapshot().contains("phoenix.txt"));
+}
+
+/// A tombstone whose delete is still being retried must never expire: doing so
+/// would let the next listing resurrect the file while the Hub still holds it.
+#[test]
+fn tombstone_survives_the_grace_while_the_delete_is_still_pending() {
+    let hub = MockHub::new();
+    let q = super::flush::DeleteQueue::direct_with_grace(hub.clone(), Duration::from_millis(50));
+    let rt = new_runtime();
+    rt.block_on(async {
+        hub.fail_next_batch(1000);
+        q.enqueue("stuck.txt".to_string());
+        q.flush_now().await; // transient failure: still queued
+        assert!(q.is_pending_delete("stuck.txt"));
+    });
+
+    // Several grace periods later the delete is still not landed.
+    std::thread::sleep(Duration::from_millis(150));
+    q.sweep_tombstones_now();
+    assert!(
+        q.is_tombstoned("stuck.txt"),
+        "a pending delete must not expire its tombstone"
+    );
+    assert!(q.queued_paths_for_test().iter().any(|p| p == "stuck.txt"));
+
+    rt.block_on(async {
+        hub.allow_batches();
+        q.flush_now().await;
+        assert!(!q.is_pending_delete("stuck.txt"), "confirmed once it lands");
+    });
+}
+
+/// `drain` must wait for an attempt already inside the Hub request instead of
+/// returning while it is still in flight (a shutdown could otherwise exit with
+/// the delete unconfirmed).
+#[test]
+fn drain_waits_for_an_in_flight_delete() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+
+        let gate = hub.install_batch_gate();
+        q.enqueue("slow.txt".to_string());
+        let attempt = tokio::spawn({
+            let q = q.clone();
+            async move { q.flush_now().await }
+        });
+        gate.wait_entered().await; // the Hub request is now in flight
+
+        // `drain` must block: it takes the same flush lock.
+        let mut drain = Box::pin(q.drain());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut drain)
+                .await
+                .is_err(),
+            "drain returned while a delete was still in flight"
+        );
+
+        gate.release();
+        attempt.await.unwrap();
+        drain.await;
+
+        let all_ops: Vec<BatchOp> = hub.take_batch_log().into_iter().flatten().collect();
+        assert!(
+            all_ops
+                .iter()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "slow.txt"))
+        );
+    });
+}
+
+/// `drain` must also wait for a streaming *direct* delete: it no longer holds
+/// the flush lock (direct deletes are ordered per path), so shutdown would
+/// otherwise return while the Hub request is still in flight.
+#[test]
+fn drain_waits_for_an_in_flight_direct_delete() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        hub.add_file("slow.txt", 4, Some("h_slow"), None);
+        vfs.lookup(ROOT_INODE, "slow.txt").await.unwrap();
+
+        let gate = hub.install_batch_gate();
+        let unlink = tokio::spawn({
+            let vfs = vfs.clone();
+            async move { vfs.unlink(ROOT_INODE, "slow.txt").await }
+        });
+        gate.wait_entered().await; // the Hub request is now in flight
+
+        let mut drain = Box::pin(vfs.delete_queue.drain());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut drain)
+                .await
+                .is_err(),
+            "drain returned while a direct delete was still in flight"
+        );
+
+        gate.release();
+        unlink.await.unwrap().unwrap();
+        // The completion that ends the delete also releases drain.
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain never returned after the direct delete completed");
+    });
+}
+
+/// Looking up a deleted path after both the parent listing and the negative
+/// cache expired must not revive it via the slow HEAD path while the delete is
+/// pending.
+#[test]
+fn tombstoned_path_is_not_resurrected_by_the_slow_lookup_path() {
+    let hub = MockHub::new();
+    hub.add_file("phoenix.txt", 10, Some("hash1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_with_metadata_ttl(&hub, &xet, Duration::from_millis(1));
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "phoenix.txt").await.unwrap();
+        vfs.unlink(ROOT_INODE, "phoenix.txt").await.unwrap();
+        assert!(vfs.delete_queue.is_tombstoned("phoenix.txt"));
+
+        // Expire the parent listing, the entry, and the negative cache, so the
+        // lookup falls through to the slow HEAD path.
+        {
+            let mut inodes = vfs.inode_table.write().unwrap();
+            inodes.invalidate_children(ROOT_INODE);
+        }
+        vfs.negative_cache_clear_for_test();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let pre_head = hub.head_file_call_count();
+        assert_eq!(vfs.lookup(ROOT_INODE, "phoenix.txt").await.unwrap_err(), libc::ENOENT);
+        assert_eq!(
+            hub.head_file_call_count(),
+            pre_head,
+            "a tombstoned path must not be HEAD-probed back to life"
+        );
+    });
+}
+
+/// A handful of point lookups into a huge directory must not materialize the
+/// whole directory: escalation is not triggered by three unrelated names.
+#[test]
+fn sparse_lookups_do_not_materialize_a_large_directory() {
+    let hub = MockHub::new();
+    const FILES: usize = 2000;
+    for i in 0..FILES {
+        hub.add_file(&format!("big/f_{i:04}.txt"), 10, Some("h"), None);
+    }
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_with_metadata_ttl(&hub, &xet, Duration::from_secs(60));
+
+    rt.block_on(async {
+        let dir = vfs.lookup(ROOT_INODE, "big").await.unwrap();
+        let pre_list = hub.list_tree_call_count();
+        let pre_len = vfs.inode_table.read().unwrap().len();
+
+        for name in ["f_0000.txt", "f_1000.txt", "f_1999.txt"] {
+            vfs.lookup(dir.ino, name).await.unwrap();
+        }
+
+        assert_eq!(
+            hub.list_tree_call_count(),
+            pre_list,
+            "three point lookups must not list the directory"
+        );
+        assert_eq!(
+            vfs.inode_table.read().unwrap().len(),
+            pre_len + 3,
+            "only the three requested files should be materialized"
+        );
+    });
+}
+
+/// The production grace is non-zero and bounded (a regression to "never expires"
+/// would surface here as a zero/infinite constant).
+#[test]
+fn tombstone_grace_is_bounded() {
+    assert!(super::flush::TOMBSTONE_GRACE > Duration::ZERO);
+    assert!(super::flush::TOMBSTONE_GRACE <= Duration::from_secs(300));
+}
+
+/// In advanced mode a *permanent* delete failure drops the tombstone (rather
+/// than hiding the path for the whole grace window and then resurrecting it).
+#[test]
+fn flush_permanent_delete_failure_drops_tombstone() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        hub.fail_batch_with_status(403, 5);
+        q.enqueue("forbidden.txt".to_string());
+        assert!(q.is_tombstoned("forbidden.txt"));
+        q.flush_now().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Permanent failure: tombstone dropped so the path is not black-holed.
+        assert!(
+            !q.is_tombstoned("forbidden.txt"),
+            "permanent failure must drop the tombstone"
+        );
+    });
+}
+
+fn all_ops(log: &[Vec<BatchOp>]) -> Vec<BatchOp> {
+    log.iter().flatten().cloned().collect()
+}
+
+fn position_of_delete(ops: &[BatchOp], path: &str) -> Option<usize> {
+    ops.iter()
+        .position(|op| matches!(op, BatchOp::DeleteFile { path: p } if p == path))
+}
+
+fn position_of_add(ops: &[BatchOp], path: &str) -> Option<usize> {
+    ops.iter()
+        .position(|op| matches!(op, BatchOp::AddFile { path: p, .. } if p == path))
+}
+
+/// Blocker 1: a stale queue entry left by a cancelled delete must never acquire
+/// authority to delete a newer file at the same path.
+///
+/// `rm a` queues the delete, `mv b a` re-creates `a` (cancelling the tombstone
+/// but leaving the queued entry), then `mv c a` fails. Restoring "the delete"
+/// for a path that had none must not revive that stale entry: the final `a` is
+/// still `b`, and the Hub never sees `delete a`.
+#[test]
+fn failed_rename_does_not_revive_a_stale_delete_for_the_destination() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 8, Some("h_b"), None);
+    hub.add_file("c", 12, Some("h_c"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+        vfs.lookup(ROOT_INODE, "c").await.unwrap();
+
+        // `rm a`: the delete is queued, `a` is gone locally.
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        assert!(q.is_pending_delete("a"));
+
+        // `mv b a` succeeds: the queued delete for `a` is cancelled, but the
+        // stale queue entry is still there.
+        vfs.rename(ROOT_INODE, "b", ROOT_INODE, "a", false).await.unwrap();
+        assert!(!q.is_tombstoned("a"), "the rename re-creates `a`");
+
+        // `mv c a` fails at the Hub.
+        hub.fail_batch_with_status(403, 1);
+        assert!(vfs.rename(ROOT_INODE, "c", ROOT_INODE, "a", false).await.is_err());
+
+        // Drain everything: neither the failed rename's rollback nor the stale
+        // queue entry may delete the `a` that now holds `b`.
+        q.flush_now().await;
+        q.flush_now().await;
+
+        let ops = all_ops(&hub.take_batch_log());
+        assert_eq!(
+            position_of_delete(&ops, "a"),
+            None,
+            "a stale cancelled delete must not delete the newer `a`: {ops:?}"
+        );
+        // The caller still sees `b`'s content under `a`: the inode at path `a`
+        // is the moved `b`, never removed by the failed rename's rollback.
+        let inodes = vfs.inode_table.read().unwrap();
+        let entry = inodes.get_by_path("a").expect("`a` must still be visible");
+        assert_eq!(
+            entry.xet_hash.as_deref(),
+            Some("h_b"),
+            "the final `a` must still contain `b`"
+        );
+    });
+}
+
+/// A slow failed rename must not roll back over a replacement another caller
+/// published meanwhile.
+///
+/// `rm a`, then `mv b a` is paused inside the Hub request, `mv c a` settles the
+/// same (now absent) destination, succeeds and publishes `c`, and only then the
+/// first `mv b a` fails with 403. Its rollback must not re-queue the delete it
+/// settled when it started: at that point `a` holds `c`, and the Hub would see
+/// `add a` (from the successful rename) followed by `delete a`.
+#[test]
+fn failed_rename_does_not_delete_a_replacement_published_meanwhile() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 8, Some("h_b"), None);
+    hub.add_file("c", 12, Some("h_c"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+        vfs.lookup(ROOT_INODE, "c").await.unwrap();
+
+        // `rm a`: the delete is queued (and unsettled), `a` is gone locally.
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        assert!(q.is_pending_delete("a"));
+
+        // Pause the first `mv b a` inside its Hub request. It has already
+        // settled the queued delete for `a` by then.
+        let gate = hub.install_batch_gate();
+        let slow = tokio::spawn({
+            let vfs = vfs.clone();
+            async move { vfs.rename(ROOT_INODE, "b", ROOT_INODE, "a", false).await }
+        });
+        gate.wait_entered().await;
+
+        // `mv c a` settles the destination after the first rename did, then
+        // succeeds: `a` now holds `c`.
+        vfs.rename(ROOT_INODE, "c", ROOT_INODE, "a", false).await.unwrap();
+
+        // The first rename now fails permanently and rolls back.
+        hub.fail_batch_with_status(403, 1);
+        gate.release();
+        assert!(slow.await.unwrap().is_err(), "the paused rename must fail");
+
+        // Nothing may delete the replacement. The successful rename's `add a`
+        // is the last word for that path.
+        q.flush_now().await;
+        q.flush_now().await;
+        let ops = all_ops(&hub.take_batch_log());
+        assert_eq!(
+            position_of_delete(&ops, "a"),
+            None,
+            "a replacement published after our settle must not be deleted: {ops:?}"
+        );
+        let inodes = vfs.inode_table.read().unwrap();
+        assert_eq!(
+            inodes
+                .get_by_path("a")
+                .expect("`a` must be visible")
+                .xet_hash
+                .as_deref(),
+            Some("h_c"),
+            "the final `a` must hold the successful rename's `c`"
+        );
+    });
+}
+
+/// Two overlapping renames onto the path whose delete `rm` queued must not
+/// lose that delete when both fail.
+///
+/// The older rename settles the queued delete, the newer one settles the (now
+/// absent) destination and both are rejected. The older rollback must not run
+/// while the newer caller still owns the path — but it must not be dropped
+/// either: once the newer one fails too, the delete `rm` queued has to be sent.
+#[test]
+fn two_failed_renames_keep_the_delete_queued_by_rm() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 8, Some("h_b"), None);
+    hub.add_file("c", 12, Some("h_c"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+        vfs.lookup(ROOT_INODE, "c").await.unwrap();
+
+        // `rm a`: the delete is queued, `a` is gone locally.
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        assert!(q.is_pending_delete("a"));
+
+        // The older rename settles that delete and pauses in its Hub request.
+        let gate_older = hub.install_batch_gate();
+        let older = tokio::spawn({
+            let vfs = vfs.clone();
+            async move { vfs.rename(ROOT_INODE, "b", ROOT_INODE, "a", false).await }
+        });
+        gate_older.wait_entered().await;
+
+        // The newer rename settles the destination after it (nothing left to
+        // settle) and pauses in its own request.
+        let gate_newer = hub.install_batch_gate();
+        let newer = tokio::spawn({
+            let vfs = vfs.clone();
+            async move { vfs.rename(ROOT_INODE, "c", ROOT_INODE, "a", false).await }
+        });
+        gate_newer.wait_entered().await;
+
+        // Both fail, the older one first. Its rollback is deferred: the newer
+        // caller may still publish `a`.
+        hub.fail_batch_with_status(503, 2);
+        gate_older.release();
+        assert_eq!(older.await.unwrap().unwrap_err(), libc::EAGAIN);
+        assert!(
+            !q.is_tombstoned("a"),
+            "the deferred rollback must not restore a delete while the newer rename is active"
+        );
+        // The stale queue entry from `rm a` is cancelled (its tombstone is
+        // gone): flushing it now must send nothing.
+        q.flush_now().await;
+        assert_eq!(
+            position_of_delete(&all_ops(&hub.take_batch_log()), "a"),
+            None,
+            "the cancelled delete must not be sent"
+        );
+
+        // The newer one fails too: the delete settled by the older rename is
+        // restored, so `rm a` is not silently undone.
+        gate_newer.release();
+        assert_eq!(newer.await.unwrap().unwrap_err(), libc::EAGAIN);
+        assert!(
+            q.is_pending_delete("a"),
+            "the delete queued by rm must be restored once every settle failed"
+        );
+
+        q.flush_now().await;
+        let ops = all_ops(&hub.take_batch_log());
+        assert!(
+            position_of_delete(&ops, "a").is_some(),
+            "the delete queued by rm must still land: {ops:?}"
+        );
+    });
+}
+
+/// The transition from "queued with a tombstone" to "in flight" must be one
+/// critical section. If the generation re-check and the in-flight mark are two
+/// scopes, a settle can run in between: it sees the path as still queued,
+/// reports the delete as cancelled, and the flush then sends it anyway.
+///
+/// The symptom is observable without peeking at internals: a rollback of that
+/// settle re-queues the delete it thought it had cancelled, so the Hub receives
+/// `delete a` twice (or once after the caller was told it was cancelled). The
+/// rounds race a flush against a settle to hit the window.
+#[test]
+fn a_settle_cannot_slip_between_the_queued_and_in_flight_states() {
+    let hub = MockHub::new();
+    let q = super::flush::DeleteQueue::direct_with_grace(hub.clone(), Duration::from_secs(60));
+    let rt = new_runtime();
+
+    rt.block_on(async {
+        const ROUNDS: usize = 20_000;
+        for round in 0..ROUNDS {
+            q.enqueue("a".to_string());
+
+            let flush = tokio::spawn({
+                let q = q.clone();
+                async move { q.flush_now().await }
+            });
+            let settle = tokio::spawn({
+                let q = q.clone();
+                async move { q.cancel_and_settle("a").await }
+            });
+            flush.await.unwrap();
+            let settled = settle.await.unwrap();
+
+            let sent_by_flush = position_of_delete(&all_ops(&hub.take_batch_log()), "a").is_some();
+
+            // Roll the settle back: `Confirmed` restores only the grace window,
+            // while `Queued` re-queues the delete it believed was cancelled.
+            q.restore_settled(&settled);
+            q.flush_now().await;
+            let resent = position_of_delete(&all_ops(&hub.take_batch_log()), "a").is_some();
+
+            assert!(
+                !(sent_by_flush && resent),
+                "round {round}: the settle reported the delete as cancelled (so its rollback \
+                 re-queued it) while the flush had already sent it"
+            );
+        }
+    });
+}
+
+/// A flush aborted mid-request (shutdown's timeout drops the future) must clear
+/// the paths it marked in flight, or every later settle on them waits forever
+/// and `drain` can never finish.
+#[test]
+fn an_aborted_flush_does_not_leave_paths_in_flight() {
+    let hub = MockHub::new();
+    let q = super::flush::DeleteQueue::direct_with_grace(hub.clone(), Duration::from_secs(60));
+    let rt = new_runtime();
+
+    rt.block_on(async {
+        q.enqueue("a".to_string());
+
+        // Stop the batch before the Hub applies it, then drop the flush future.
+        let gate = hub.install_presend_gate();
+        let flush = tokio::spawn({
+            let q = q.clone();
+            async move { q.flush_now().await }
+        });
+        gate.wait_reached().await;
+        flush.abort();
+        let _ = flush.await;
+
+        // The failed attempt must be retried, not leave the path in flight...
+        assert!(
+            q.queued_paths_for_test().iter().any(|p| p == "a"),
+            "an aborted flush must re-queue its deletes"
+        );
+        // ...and a settle must return instead of waiting for a request that no
+        // longer exists.
+        let settled = tokio::time::timeout(Duration::from_millis(200), q.cancel_and_settle("a")).await;
+        assert!(
+            settled.is_ok(),
+            "a settle must not wait on an aborted flush's leftovers"
+        );
+        q.commit_settled(&settled.unwrap());
+
+        // `drain` must terminate too.
+        tokio::time::timeout(Duration::from_secs(5), q.drain())
+            .await
+            .expect("drain never finished after an aborted flush");
+    });
+}
+
+/// A stalled `unlink` must only hold up the path it deletes. Streaming mode
+/// used to take the queue's flush lock for the whole Hub request, so one slow
+/// delete serialized every other delete across the mount.
+#[test]
+fn a_stalled_unlink_does_not_block_deletes_of_other_paths() {
+    let hub = MockHub::new();
+    hub.add_file("slow.txt", 4, Some("h_slow"), None);
+    hub.add_file("fast.txt", 4, Some("h_fast"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "slow.txt").await.unwrap();
+        vfs.lookup(ROOT_INODE, "fast.txt").await.unwrap();
+
+        // The delete of `slow.txt` is in flight and will not be answered yet.
+        let gate = hub.install_batch_gate();
+        let slow = tokio::spawn({
+            let vfs = vfs.clone();
+            async move { vfs.unlink(ROOT_INODE, "slow.txt").await }
+        });
+        gate.wait_entered().await;
+
+        // An unrelated delete must complete while that request is stalled.
+        let fast = tokio::time::timeout(Duration::from_millis(500), vfs.unlink(ROOT_INODE, "fast.txt")).await;
+        assert!(fast.is_ok(), "an unrelated unlink must not wait for a stalled one");
+        fast.unwrap().unwrap();
+
+        gate.release();
+        slow.await.unwrap().unwrap();
+
+        let ops = all_ops(&hub.take_batch_log());
+        assert!(
+            position_of_delete(&ops, "fast.txt").is_some(),
+            "the unrelated delete landed: {ops:?}"
+        );
+        assert!(
+            position_of_delete(&ops, "slow.txt").is_some(),
+            "the stalled delete landed: {ops:?}"
+        );
+    });
+}
+
+/// A streaming `unlink` that the Hub rejects is not a queued delete: a rename
+/// overlapping it must wait for the request and, on its own failure, restore
+/// nothing. Previously the rename settled the unlink's in-flight tombstone and
+/// re-queued the delete, so the background flusher deleted `a` afterwards.
+#[test]
+fn failed_streaming_unlink_is_not_restored_by_a_failed_rename() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 4, Some("h_b"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+
+        // `rm a`: the delete is in flight in the Hub.
+        let gate = hub.install_batch_gate();
+        let unlink = tokio::spawn({
+            let vfs = vfs.clone();
+            async move { vfs.unlink(ROOT_INODE, "a").await }
+        });
+        gate.wait_entered().await;
+
+        // `mv b a` must wait for that delete rather than settle it.
+        let mut rename = Box::pin(vfs.rename(ROOT_INODE, "b", ROOT_INODE, "a", false));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut rename)
+                .await
+                .is_err(),
+            "rename must wait for the in-flight unlink's delete"
+        );
+
+        // The Hub rejects both calls transiently, the unlink first.
+        hub.fail_batch_with_status(503, 2);
+        gate.release();
+        assert_eq!(unlink.await.unwrap().unwrap_err(), libc::EAGAIN);
+        assert_eq!(rename.await.unwrap_err(), libc::EAGAIN);
+
+        // The failed unlink left nothing for the rename to restore.
+        let q = vfs.delete_queue.clone();
+        assert!(!q.is_tombstoned("a"), "a failed unlink leaves no tombstone");
+        assert!(q.queued_paths_empty_for_test(), "and nothing to retry");
+
+        // Nothing may delete `a` afterwards.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        q.drain().await;
+        let ops = all_ops(&hub.take_batch_log());
+        assert_eq!(
+            position_of_delete(&ops, "a"),
+            None,
+            "a failed unlink must not delete `a` later: {ops:?}"
+        );
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+    });
+}
+
+/// A settle must record its claim atomically with cancelling the delete.
+///
+/// Two callers race on the same path: one settles the queued delete and then
+/// fails (`mv b a` rolling back), the other settles and publishes (`mv c a`
+/// succeeding). If the first caller's claim is recorded in a second critical
+/// section instead, the second caller can settle *and commit* in between: the
+/// commit clears an empty stack, the late claim survives, and its rollback
+/// re-queues `delete a` over the published replacement.
+///
+/// The window is two instructions wide, so this drives it by racing the two
+/// tasks repeatedly; detection is therefore probabilistic. Measured: against the
+/// two-critical-section version it fails 13/13 runs at 50 000 rounds (typically
+/// within the first few hundred), while the fixed version passes 10/10 (and the
+/// rounds it does run cost ~1 s in total, since nothing ever fails).
+#[test]
+fn a_settle_claim_cannot_land_after_a_racing_commit() {
+    let hub = MockHub::new();
+    let q = super::flush::DeleteQueue::direct_with_grace(hub.clone(), Duration::from_secs(60));
+    let rt = new_runtime();
+
+    rt.block_on(async {
+        const ROUNDS: usize = 50_000;
+        for round in 0..ROUNDS {
+            q.enqueue("a".to_string());
+
+            // `mv b a`: settles the queued delete, then fails.
+            let rollback = tokio::spawn({
+                let q = q.clone();
+                async move {
+                    let settled = q.cancel_and_settle("a").await;
+                    q.restore_settled(&settled);
+                }
+            });
+            // `mv c a`: settles the same path and publishes.
+            let commit = tokio::spawn({
+                let q = q.clone();
+                async move {
+                    let settled = q.cancel_and_settle("a").await;
+                    q.commit_settled(&settled);
+                }
+            });
+            rollback.await.unwrap();
+            commit.await.unwrap();
+
+            q.flush_now().await;
+            let ops = all_ops(&hub.take_batch_log());
+            assert_eq!(
+                position_of_delete(&ops, "a"),
+                None,
+                "round {round}: a failed settle must not delete the replacement its race published: {ops:?}"
+            );
+            assert!(
+                !q.is_tombstoned("a"),
+                "round {round}: the published path must not be tombstoned"
+            );
+        }
+    });
+}
+
+/// Queue-level ordering guarantee behind the two-caller rename bug: the settle
+/// claim of a caller is superseded by any later settle of the same path, so an
+/// older caller's rollback never restores a delete over a newer caller's work.
+/// A successful commit discards the whole claim stack, and a rollback restores
+/// once the newer caller's claim is gone.
+#[test]
+fn settle_claims_invalidate_older_rollbacks() {
+    let hub = MockHub::new();
+    let q = super::flush::DeleteQueue::direct_with_grace(hub.clone(), Duration::from_secs(60));
+    let rt = new_runtime();
+
+    rt.block_on(async {
+        // Two callers settle a queued delete for the same path. The first
+        // cancels it (the stale queue entry stays but is generation-filtered);
+        // the second finds nothing left to settle.
+        q.enqueue("a".to_string());
+        let older = q.cancel_and_settle("a").await;
+        let newer = q.cancel_and_settle("a").await;
+
+        // The newer caller succeeds after the older one is still in flight: its
+        // commit discards every claim. The older caller's rollback must then
+        // restore nothing, or it would re-queue a delete over the new content.
+        q.commit_settled(&newer);
+        q.restore_settled(&older);
+        assert!(
+            !q.is_tombstoned("a"),
+            "a superseded rollback must not restore the delete"
+        );
+        q.flush_now().await;
+        assert!(
+            !all_ops(&hub.take_batch_log())
+                .iter()
+                .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "a")),
+            "the stale queue entry must never be sent"
+        );
+
+        // Now the newer caller fails instead: it has nothing of its own to
+        // restore (it settled no delete), but the older caller's settle is
+        // still valid because no one committed in between.
+        q.enqueue("b".to_string());
+        let older = q.cancel_and_settle("b").await;
+        let newer = q.cancel_and_settle("b").await;
+        q.restore_settled(&newer);
+        assert!(!q.is_tombstoned("b"), "the newer caller settled no delete");
+        q.restore_settled(&older);
+        assert!(q.is_pending_delete("b"), "the older caller restores the settled delete");
+    });
+}
+
+/// Blocker 1 (ordinary case): a failed rename over an existing destination with
+/// no prior unlink must not invent a tombstone. The destination stays visible
+/// after a listing refresh.
+#[test]
+fn failed_rename_over_existing_destination_keeps_it_visible() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 8, Some("h_b"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+
+        hub.fail_batch_with_status(403, 1);
+        assert!(vfs.rename(ROOT_INODE, "b", ROOT_INODE, "a", false).await.is_err());
+
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        assert!(
+            !q.is_tombstoned("a"),
+            "a destination that had no delete must not gain a tombstone"
+        );
+
+        // A listing refresh must keep the still-existing destination.
+        vfs.inode_table.write().unwrap().invalidate_children(ROOT_INODE);
+        let names: Vec<String> = vfs
+            .readdir(ROOT_INODE)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.to_string())
+            .collect();
+        assert!(names.contains(&"a".to_string()), "destination vanished: {names:?}");
+        let attr = vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        assert_eq!(attr.size, 4, "the destination still holds `a`'s content");
+    });
+}
+
+/// Blocker 2: a delete already sent for `a` stays visible to every caller
+/// reusing the path until the Hub request finishes. A concurrent create waits,
+/// and a rename onto `a` sees the pending delete instead of publishing `a`
+/// ahead of it.
+#[test]
+fn in_flight_delete_blocks_every_caller_reusing_the_path() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("c", 12, Some("h_c"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "c").await.unwrap();
+
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+
+        // Pause the delete of `a` inside the Hub request.
+        let gate = hub.install_batch_gate();
+        let attempt = tokio::spawn({
+            let q = q.clone();
+            async move { q.flush_now().await }
+        });
+        gate.wait_entered().await;
+
+        // A create of `a` reaches the wait for that delete.
+        let mut create = Box::pin(vfs.create(ROOT_INODE, "a", 0o644, 1000, 1000, Some(42)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut create)
+                .await
+                .is_err(),
+            "create must wait for the in-flight delete it reuses"
+        );
+
+        // A rename onto `a` must also wait instead of publishing `a` first.
+        let mut rename = Box::pin(vfs.rename(ROOT_INODE, "c", ROOT_INODE, "a", false));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut rename)
+                .await
+                .is_err(),
+            "rename must wait for the in-flight delete of its destination"
+        );
+
+        // An unrelated create still proceeds while the gate is held.
+        let unrelated = tokio::time::timeout(
+            Duration::from_millis(500),
+            vfs.create(ROOT_INODE, "unrelated", 0o644, 1000, 1000, Some(7)),
+        )
+        .await;
+        assert!(unrelated.is_ok(), "an unrelated create must not block on the gate");
+        if let Ok((_, fh)) = unrelated.unwrap() {
+            vfs.release(fh).await.unwrap();
+        }
+
+        gate.release();
+        attempt.await.unwrap();
+        let (_, fh) = create.await.unwrap();
+        vfs.release(fh).await.unwrap();
+        rename.await.unwrap();
+
+        let ops = all_ops(&hub.take_batch_log());
+        let del_a = position_of_delete(&ops, "a").expect("delete of a");
+        let add_a = position_of_add(&ops, "a").expect("add of a");
+        assert!(
+            del_a < add_a,
+            "the Hub delete for `a` must finish before the replacement add: {ops:?}"
+        );
+        // The rename won the name: the inode at path `a` is the moved `c`.
+        let inodes = vfs.inode_table.read().unwrap();
+        let entry = inodes.get_by_path("a").expect("`a` must be visible");
+        assert_eq!(
+            entry.xet_hash.as_deref(),
+            Some("h_c"),
+            "the replacement must not be deleted"
+        );
+    });
+}
+
+/// Blocker 3: a local symlink re-occupying a path does not cancel a promised
+/// remote delete. The queued delete still lands, and the local symlink stays
+/// usable through the mount.
+#[test]
+fn local_symlink_does_not_cancel_the_promised_remote_delete() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.unlink(ROOT_INODE, "a").await.unwrap();
+
+        // `rm a && ln -s target a`: the symlink exists only locally, but the
+        // old remote object still has a delete promised.
+        let link = vfs.symlink(ROOT_INODE, "a", "target", 0o777, 1000, 1000).await.unwrap();
+
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        q.flush_now().await;
+        q.flush_now().await;
+
+        let ops = all_ops(&hub.take_batch_log());
+        assert!(
+            position_of_delete(&ops, "a").is_some(),
+            "the promised remote delete must still land: {ops:?}"
+        );
+
+        // The local symlink stays usable: readable, and present in readdir even
+        // after a stale remote listing that still lists the old `a`.
+        assert_eq!(vfs.readlink(link.ino).unwrap(), "target");
+        assert_eq!(vfs.lookup(ROOT_INODE, "a").await.unwrap().kind, InodeKind::Symlink);
+
+        vfs.inode_table.write().unwrap().invalidate_children(ROOT_INODE);
+        let names: Vec<String> = vfs
+            .readdir(ROOT_INODE)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.to_string())
+            .collect();
+        assert!(
+            names.contains(&"a".to_string()),
+            "the local symlink vanished: {names:?}"
+        );
+    });
+}
+
+/// The hard-link rollback uses the same helper: a failed `ln` over a queued
+/// delete re-queues it, while one over a path with no delete state invents
+/// nothing.
+#[test]
+fn failed_link_restores_only_the_delete_it_settled() {
+    let hub = MockHub::new();
+    hub.add_file("a", 4, Some("h_a"), None);
+    hub.add_file("b", 8, Some("h_b"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let src = vfs.lookup(ROOT_INODE, "a").await.unwrap();
+        vfs.lookup(ROOT_INODE, "b").await.unwrap();
+
+        // `rm b && ln a b`, but the link's add fails: the queued delete is
+        // restored and still lands.
+        vfs.unlink(ROOT_INODE, "b").await.unwrap();
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        hub.fail_batch_with_status(403, 1);
+        assert!(vfs.link(src.ino, ROOT_INODE, "b").await.is_err());
+        q.flush_now().await;
+        let ops = all_ops(&hub.take_batch_log());
+        assert!(
+            position_of_delete(&ops, "b").is_some(),
+            "the settled delete must be re-queued: {ops:?}"
+        );
+
+        // `ln a newname` with no prior delete: a failure must not invent a
+        // tombstone or a delete for a path that never had one.
+        hub.fail_batch_with_status(403, 1);
+        assert!(vfs.link(src.ino, ROOT_INODE, "newname").await.is_err());
+        assert!(
+            !q.is_tombstoned("newname"),
+            "a failed link over a path without a delete must not create a tombstone"
+        );
+        q.flush_now().await;
+        let ops = all_ops(&hub.take_batch_log());
+        assert!(
+            position_of_delete(&ops, "newname").is_none(),
+            "a failed link must not delete a path that had no delete: {ops:?}"
+        );
     });
 }
 
@@ -7540,5 +9264,44 @@ fn rename_in_flight_is_safe_from_updates_prunes_and_entries_without_hash() {
             inodes.get_by_path("dst/sub/nohash.txt").is_some(),
             "file without hash lost"
         );
+    });
+}
+
+/// The background loop retries a failed delete on its own timer, without a new
+/// unlink to wake it — otherwise a rejected `rm` would only land on the next
+/// unrelated delete or at shutdown. (Advanced mode: streaming unlink is
+/// synchronous.)
+#[test]
+fn delete_batcher_retries_on_its_timer() {
+    let hub = MockHub::new();
+    hub.add_file("retry.txt", 10, Some("hash1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "retry.txt").await.unwrap();
+
+        let q = vfs.flush_manager.as_ref().unwrap().delete_queue_handle();
+        // Fail every batch call, unlink, and confirm the delete stays queued.
+        hub.fail_next_batch(1000);
+        vfs.unlink(ROOT_INODE, "retry.txt").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(
+            !q.queued_paths_empty_for_test() || q.is_pending_delete("retry.txt"),
+            "a rejected delete must stay queued for retry"
+        );
+
+        // Let the next retry timer tick succeed, without enqueueing anything
+        // new: the queued delete must land on its own.
+        hub.allow_batches();
+        let mut landed = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if q.queued_paths_empty_for_test() && !q.is_pending_delete("retry.txt") {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "timer retry never flushed the queued delete");
     });
 }

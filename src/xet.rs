@@ -283,7 +283,7 @@ impl StagingDir {
     /// plain add (old=0), plain remove (new=0), and in-place resize.
     pub fn resize_bytes(&self, old: u64, new: u64) {
         self.bytes_used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(old).saturating_add(new))
             })
             .ok();

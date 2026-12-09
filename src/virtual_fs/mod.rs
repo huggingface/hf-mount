@@ -23,6 +23,8 @@ use inode::{InodeEntry, InodeKind, InodeTable};
 use remote_reader::{ReadAheadBudget, RemoteReader};
 use staging::StagingCoordinator;
 
+use flush::SettledDelete;
+
 // ── Cross-platform positional I/O ──────────────────────────────────────
 
 /// Positional read: pread(2) on Unix. On Windows it also moves the seek
@@ -246,6 +248,10 @@ pub struct VirtualFs {
     /// Batched flush pipeline: dirty file writes + remote delete queue.
     /// Only present in advanced_writes mode.
     flush_manager: Option<flush::FlushManager>,
+    /// Batched remote deletes (both write modes). Coalesces a burst of unlinks
+    /// into a few `batch_operations` instead of one Hub call per file, and
+    /// retries/tombstones them so a queued delete is durable.
+    delete_queue: Arc<flush::DeleteQueue>,
     /// shutdown() is called multiple times by design (FUSE destroy, post-join
     /// safety net, sidecar SIGTERM); the sequence runs once. In particular a
     /// streaming drain aborted by its timeout leaves handles in open_files —
@@ -343,6 +349,15 @@ impl VirtualFs {
             None
         };
 
+        // Remote deletes are queued and batched to keep `rm -rf` cheap. Both
+        // modes hand the FlushManager its own queue (it drives the flush cycle);
+        // streaming mode has no FlushManager, so it builds the same queue here,
+        // driven by the queue's own retry/debounce loop.
+        let delete_queue = match &flush_manager {
+            Some(fm) => fm.delete_queue_handle(),
+            None => flush::DeleteQueue::new(hub_client.clone(), &runtime, flush::RETRY_INTERVAL),
+        };
+
         // Create open_files before poll task so we can share with it
         let open_files: Arc<RwLock<HashMap<u64, OpenFile>>> = Arc::new(RwLock::new(HashMap::new()));
 
@@ -403,6 +418,7 @@ impl VirtualFs {
             dir_loading_locks: Mutex::new(HashMap::new()),
             pending_commits: Mutex::new(HashMap::new()),
             flush_manager,
+            delete_queue,
             poll_handle: Mutex::new(poll_handle),
             remote_sync,
             invalidator,
@@ -701,12 +717,32 @@ impl VirtualFs {
             if let Some(handle) = self.lru_handle.lock().expect("lru_handle poisoned").take() {
                 handle.abort();
             }
-            // Flush all dirty files + queued deletes.
+            // All teardown work shares ONE deadline so the advertised
+            // `--flush-shutdown-timeout-ms` bound holds (README: must be <
+            // terminationGracePeriodSeconds). Draining the delete queue with a
+            // fresh timeout after the flush drain would double the worst case.
+            let deadline = std::time::Instant::now() + self.flush_shutdown_timeout;
+            let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+
+            // Advanced mode: `FlushManager::shutdown` drains dirty files AND
+            // flushes the shared delete queue under this same deadline.
+            // Streaming mode: drain in-flight streaming writers, then the
+            // delete queue, both bounded by the same deadline.
             if let Some(fm) = &self.flush_manager {
                 let dirty = self.inode_table.read().expect("inodes poisoned").dirty_inos();
                 fm.shutdown(dirty, &self.runtime, self.flush_shutdown_timeout);
             } else if !self.read_only {
                 self.drain_streaming_writes();
+                flush::run_blocking(|| {
+                    self.runtime.block_on(async {
+                        if tokio::time::timeout(remaining(), self.delete_queue.drain())
+                            .await
+                            .is_err()
+                        {
+                            warn!("Remote-delete drain exceeded shutdown timeout; abandoning queued deletes.");
+                        }
+                    });
+                });
             }
             info!("Flush loop finished, VFS shut down.");
         });
@@ -978,7 +1014,18 @@ impl VirtualFs {
                 return Err(e.to_errno());
             }
         };
+        self.install_children(parent_ino, &prefix, entries)
+    }
 
+    /// Install `entries` (a listing of `prefix`) as `parent_ino`'s children.
+    /// Returns whether the listing was installed (false if it was already
+    /// fresh, e.g. a concurrent load won the race).
+    fn install_children(
+        &self,
+        parent_ino: u64,
+        prefix: &str,
+        entries: Vec<crate::hub_api::TreeEntry>,
+    ) -> VirtualFsResult<bool> {
         let mut inodes = self.inode_table.write().expect("inodes poisoned");
         match inodes.get(parent_ino) {
             Some(e) if self.listing_is_fresh(e) => return Ok(false),
@@ -991,6 +1038,10 @@ impl VirtualFs {
         // Entries skipped for a rename in flight: the listing stays stale, so
         // the next lookup after the rename re-lists and sees them.
         let mut skipped_rename = false;
+        // Snapshot tombstones once for the whole listing: checking per entry
+        // would lock the tombstone map N times while holding the inode write
+        // lock on a large directory.
+        let tombstoned = self.delete_queue.tombstones_snapshot();
 
         for entry in entries {
             // A rename in flight committed this path: its local move inserts it.
@@ -998,12 +1049,18 @@ impl VirtualFs {
                 skipped_rename = true;
                 continue;
             }
+            // A path with a pending/grace remote delete must not be resurrected
+            // by a listing fetched before that delete landed. Skip it; a
+            // re-creation through the mount cancels the tombstone.
+            if tombstoned.contains(&entry.path) {
+                continue;
+            }
             // Convert absolute bucket path to path relative to current directory.
             // e.g. prefix="models" → "models/bert/config.json" → "bert/config.json"
             let rel_path = if prefix.is_empty() {
                 entry.path.clone()
             } else {
-                match crate::hub_api::strict_descendant_rel(&entry.path, &prefix) {
+                match crate::hub_api::strict_descendant_rel(&entry.path, prefix) {
                     Some(rel) => rel.to_string(),
                     // list_tree guarantees strict descendants; skip defensively.
                     None => continue,
@@ -1427,6 +1484,11 @@ impl VirtualFs {
     }
 
     /// Remove a path from the negative cache (e.g. after create/rename).
+    #[cfg(test)]
+    fn negative_cache_clear_for_test(&self) {
+        self.negative_cache.write().expect("negative_cache poisoned").clear();
+    }
+
     fn negative_cache_remove(&self, path: &str) {
         self.negative_cache.write().expect("neg_cache poisoned").remove(path);
     }
@@ -1516,6 +1578,11 @@ impl VirtualFs {
                 Some(entry) if entry.kind == InodeKind::File || self.listing_is_fresh(parent_entry) => {
                     FastResult::Hit(self.make_vfs_attr(entry))
                 }
+                // A symlink exists only in the local table: a remote listing
+                // never recreates it, so serve it without a fresh parent
+                // listing even while a remote delete for the old object at the
+                // same path is still pending.
+                Some(entry) if entry.kind == InodeKind::Symlink => FastResult::Hit(self.make_vfs_attr(entry)),
                 // Cached non-file under an unloaded or stale parent: we can't
                 // HEAD-probe a directory to check it still exists (resolve
                 // endpoint only serves files), so defer to the slow path which lists.
@@ -1567,6 +1634,14 @@ impl VirtualFs {
                 if self.negative_cache_check(&full_path) {
                     return Err(libc::ENOENT);
                 }
+                // A path with a pending remote delete is gone from the client's
+                // view even if the Hub still lists its old object: serve ENOENT
+                // rather than resurrecting it via the HEAD probe below (the
+                // tombstone outlives the negative-cache TTL, so this covers the
+                // window before the batched delete lands).
+                if self.delete_queue.is_tombstoned(&full_path) {
+                    return Err(libc::ENOENT);
+                }
                 // Skip HEAD/list probes for purely-local directories
                 // (locally-mkdir'd this session, never seen on remote):
                 // there's no remote state to discover, so the cached listing
@@ -1593,33 +1668,33 @@ impl VirtualFs {
                 match self.head_probe(&full_path).await {
                     HeadProbe::File(head) => return self.insert_file_from_head(parent, name, &full_path, head),
                     HeadProbe::Transient(e) => return Err(e.to_errno()),
-                    HeadProbe::Inconclusive => {}
-                }
-                // The resolve endpoint returns 404 for directories, so a HEAD
-                // miss could still be a remotely-added dir. Targeted listing
-                // catches that; list_tree only returns strict descendants of
-                // the path, so a non-empty result means the dir exists.
-                let entries = match self.hub_client.list_tree(&full_path).await {
-                    Ok(entries) => entries,
-                    Err(e) if e.is_transient() => {
-                        debug!("list miss-probe {} failed: {}", full_path, e);
-                        return Err(e.to_errno());
+                    // A sizeless hit still needs the parent listing, and this
+                    // branch is reached with a freshly listed parent, so the
+                    // targeted listing below can only mis-size it: defer.
+                    HeadProbe::Sizeless => {
+                        let inodes = self.inode_table.read().expect("inodes poisoned");
+                        return inodes
+                            .lookup_child(parent, name)
+                            .map(|e| self.make_vfs_attr(e))
+                            .ok_or(libc::ENOENT);
                     }
-                    // The repo tree endpoint returns 404 for a nonexistent
-                    // path (buckets return an empty listing): an authoritative
-                    // miss. Other permanent failures also fall through to the
-                    // negative cache — pre-existing behavior, and unlike
-                    // transient ones they won't clear within NEG_CACHE_TTL.
-                    Err(e) => {
-                        debug!("list miss-probe {} failed permanently: {}", full_path, e);
-                        Vec::new()
+                    // The resolve endpoint returns 404 for directories, so a
+                    // HEAD miss could still be a remotely-added dir. A listing
+                    // of the path itself settles it (both listing forms return
+                    // strict descendants, so a non-empty result means it is a
+                    // directory) without listing the parent's siblings.
+                    HeadProbe::Inconclusive => {
+                        return match self.probe_targeted_dir(parent, name, &full_path).await {
+                            Ok(attr) => Ok(attr),
+                            Err(ProbeError::Transient(e)) => Err(e.to_errno()),
+                            Err(ProbeError::Miss) => {
+                                // The listing is authoritative for this name.
+                                self.negative_cache_insert(full_path);
+                                Err(libc::ENOENT)
+                            }
+                        };
                     }
-                };
-                if !entries.is_empty() {
-                    return self.insert_dir(parent, name, &full_path);
                 }
-                self.negative_cache_insert(full_path);
-                return Err(libc::ENOENT);
             }
             FastResult::NotLoaded => {} // fall through to slow path
         }
@@ -1638,6 +1713,14 @@ impl VirtualFs {
             return Err(libc::ENOENT);
         }
 
+        // A pending remote delete hides the path from *every* lookup path, not
+        // just the cached-listing miss above: once the parent listing and the
+        // negative cache expire, the slow path would HEAD the still-live object
+        // and re-insert the file the caller already deleted.
+        if self.delete_queue.is_tombstoned(&full_path) {
+            return Err(libc::ENOENT);
+        }
+
         // Overlay precedence (see FastResult::Miss): defer to the parent
         // listing + merge so the local entry is what we resolve.
         if self.overlay_lookup_takes_precedence(parent, &full_path)? {
@@ -1649,9 +1732,23 @@ impl VirtualFs {
                 .ok_or(libc::ENOENT);
         }
 
-        // Resolve the single requested path via HEAD instead of listing the
-        // whole parent — for point-access workloads (no `readdir`) this keeps
-        // the inode table scoped to what the caller actually touches.
+        // A cached directory (or symlink) under an unloaded parent cannot be
+        // HEAD-probed — the resolve endpoint only serves files, and a symlink
+        // exists only locally — so the parent listing is authoritative. This is
+        // bounded by the parent's real child count and only runs for entries
+        // that are already known to be non-files.
+        // Resolve the single requested path via HEAD when the Hub can answer
+        // for it. This is deliberately *not* an escalating "list the parent
+        // after N lookups" heuristic: at N=3 it materialized a 50k-file
+        // directory, and moving N to 8 just moved the cliff. Point lookups of
+        // files therefore never list the parent, however many arrive;
+        // sibling-heavy workloads get the one listing they need from
+        // `readdir`.
+        //
+        // A HEAD answer is only final for *files* with a size. Everything else
+        // (a directory, a missing name, a permanent probe error, or a rate
+        // limit) defers to the parent listing — the pre-existing rule, and the
+        // only way to tell an empty directory from a missing one.
         let head_probe = match self.head_probe(&full_path).await {
             HeadProbe::File(head) => return self.insert_file_from_head(parent, name, &full_path, head),
             other => other,
@@ -1694,10 +1791,33 @@ impl VirtualFs {
     /// returns its errno — swallowing it into ENOENT would cache a false
     /// negative that hides a freshly committed path (e.g. a `_READY` marker)
     /// for NEG_CACHE_TTL even after the Hub recovers.
+    /// Resolve `parent/name` with a listing of `full_path` only.
+    ///
+    /// Both remote listing forms return strict descendants of a prefix, so a
+    /// non-empty result means the path is a directory (a file has none). This
+    /// never materializes the parent's siblings.
+    async fn probe_targeted_dir(
+        &self,
+        parent: u64,
+        name: &str,
+        full_path: &str,
+    ) -> std::result::Result<VirtualFsAttr, ProbeError> {
+        match self.hub_client.list_tree(full_path).await {
+            Ok(entries) if entries.is_empty() => Err(ProbeError::Miss),
+            Ok(_) => self.insert_dir(parent, name, full_path).map_err(|_| ProbeError::Miss),
+            Err(e) if e.is_transient() => Err(ProbeError::Transient(e)),
+            Err(e) => {
+                debug!("targeted list {} failed permanently: {}", full_path, e);
+                Err(ProbeError::Miss)
+            }
+        }
+    }
+
     async fn head_probe(&self, full_path: &str) -> HeadProbe {
         match self.hub_client.head_file(full_path).await {
             Ok(Some(head)) if head.size.is_some() => HeadProbe::File(head),
-            Ok(_) => HeadProbe::Inconclusive,
+            Ok(Some(_)) => HeadProbe::Sizeless,
+            Ok(None) => HeadProbe::Inconclusive,
             Err(e) if e.is_transient() => HeadProbe::Transient(e),
             Err(e) => {
                 debug!(
@@ -2909,9 +3029,14 @@ impl VirtualFs {
         };
 
         self.negative_cache_remove(&full_path);
-        if let Some(fm) = &self.flush_manager {
-            fm.cancel_delete(&full_path);
-        }
+        // The name is ours to write now: if a delete for it is still pending,
+        // wait it out so it cannot land after this file's content and remove
+        // it. Only waits when such a delete exists — a plain create during an
+        // unrelated `rm -rf` flush must not block on the network. This also
+        // clears a confirmed tombstone, which would otherwise hide the new
+        // entry from listing reconciliation.
+        let settled = self.delete_queue.cancel_and_settle(&full_path).await;
+        self.delete_queue.commit_settled(&settled);
 
         if self.advanced_writes {
             // Advanced mode: staging file on disk + async flush (or overlay file in overlay mode).
@@ -3240,7 +3365,10 @@ impl VirtualFs {
             None => source.ok_or(libc::ENOTSUP)?,
         };
 
-        // Phase 2: commit the alias to the Hub.
+        // `rm b && ln a b`: settle a delete of the link name first, or the Hub
+        // can apply `delete b` after `add b` and remove the alias. Same
+        // ordering rule as `rename`.
+        let settled_delete = self.delete_queue.cancel_and_settle(&new_full_path).await;
         let now = SystemTime::now();
         let mtime_ms = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let ops = [BatchOp::AddFile {
@@ -3254,14 +3382,16 @@ impl VirtualFs {
                 "link: failed to commit {} as alias of {}: {}",
                 new_full_path, source.path, e
             );
+            // The add never landed: restore the delete we settled (or the
+            // grace window, if it had already landed) so the old object is not
+            // left behind and not resurrected by a stale listing. Skipped if a
+            // concurrent caller reused the name meanwhile.
+            self.delete_queue.restore_settled(&settled_delete);
             return Err(e.to_errno());
         }
+        self.delete_queue.commit_settled(&settled_delete);
 
         self.negative_cache_remove(&new_full_path);
-        // Cancel any queued remote delete for the destination path (rm b && ln a b).
-        if let Some(fm) = &self.flush_manager {
-            fm.cancel_delete(&new_full_path);
-        }
 
         // Phase 3: insert the alias into the inode table under the write lock.
         let mut inodes = self.inode_table.write().expect("inodes poisoned");
@@ -3383,20 +3513,48 @@ impl VirtualFs {
             return Err(libc::EPERM);
         }
 
-        // Advanced writes: queue delete for batched flush in the flush_loop.
-        // Simple mode: delete synchronously (one HTTP call per unlink).
+        // Streaming mode deletes synchronously, all the way through: the
+        // caller gets the Hub's answer (`EACCES` on 403, `EAGAIN` on a transient
+        // failure) and a failure leaves no state behind. Queueing a retry here
+        // would be wrong — the caller may legitimately retry `unlink` itself,
+        // or re-create and write the path, and a later background retry would
+        // then delete that new content.
+        //
+        // Advanced mode queues the delete for the flush loop's batcher, which
+        // coalesces a burst of unlinks (`rm -rf`) into a handful of
+        // batch_operations; the local entry is removed below regardless and the
+        // tombstone reconciles via poll/live-follow if the call is delayed.
         if needs_remote_delete {
-            if let Some(fm) = &self.flush_manager {
-                fm.enqueue_delete(full_path.clone());
-            } else if let Err(e) = self
-                .hub_client
-                .batch_operations(&[BatchOp::DeleteFile {
-                    path: full_path.clone(),
-                }])
-                .await
-            {
-                error!("Remote delete failed for {}: {}", full_path, e);
-                return Err(e.to_errno());
+            if self.advanced_writes {
+                self.delete_queue.enqueue(full_path.clone());
+            } else {
+                // Tombstone and mark the path in flight for the duration of
+                // the call: a concurrent lookup must not resurrect the file
+                // from a pre-delete listing, and a concurrent settle (a
+                // `create`, `rename` or `link` reusing the path) must wait for
+                // this request instead of mistaking it for a queued delete it
+                // could cancel and restore — restoring it would make that
+                // caller's rollback re-queue a delete the Hub just refused.
+                // The mark is per path, so unrelated deletes and settles never
+                // wait on this request.
+                let direct = self.delete_queue.begin_direct_delete(&full_path);
+                match self
+                    .hub_client
+                    .batch_operations(&[BatchOp::DeleteFile {
+                        path: full_path.clone(),
+                    }])
+                    .await
+                {
+                    Ok(()) => direct.confirm(),
+                    Err(e) => {
+                        // Nothing landed and nothing will be retried: drop the
+                        // tombstone so the file stays visible, unqueue nothing,
+                        // and report the error to the caller.
+                        direct.release();
+                        error!("Remote delete failed for {}: {}", full_path, e);
+                        return Err(e.to_errno());
+                    }
+                }
             }
         }
 
@@ -3501,12 +3659,23 @@ impl VirtualFs {
             );
             if let Some(entry) = inodes.get_mut(ino) {
                 entry.symlink_target = Some(target.to_string());
+                // A symlink exists only in the local table (the Hub has no
+                // symlink object), so a re-list must never prune it as a stale
+                // remote child of its parent.
+                entry.created_locally = true;
             }
             inodes.touch_parent(parent, now);
             (ino, full_path)
         };
 
         self.negative_cache_remove(&full_path);
+        // A symlink exists only locally, but it does not replace the remote
+        // object that a pending delete is still promised for: `rm a && ln -s
+        // t a` must still delete the old remote `a`, or it survives unmount
+        // (and a stale listing keeps resurrecting it). Keep the delete and its
+        // tombstone: the tombstone masks the (gone) remote object, while the
+        // local symlink is served from the inode table and protected from
+        // re-list pruning by `created_locally`.
         let inodes = self.inode_table.read().expect("inodes poisoned");
         Ok(self.make_vfs_attr(inodes.get(ino).ok_or(libc::ENOENT)?))
     }
@@ -3684,10 +3853,33 @@ impl VirtualFs {
 
         // Phase 2: sync to remote (add + delete ops). Skipped in overlay mode
         // since writes never propagate beyond the local backing.
+        //
+        // Before the add lands, settle every delete for a path the rename is
+        // about to re-create (`rm a && mv b a`): wait out one already sent, and
+        // drop its tombstone (pending OR confirmed — a confirmed one hides the
+        // new file from listing reconciliation for `TOMBSTONE_GRACE`). Only
+        // those paths are touched: `rm -rf dst && mv src dst` must still delete
+        // `dst/old`, which the rename does not re-create.
+        let settled = self.rename_settle_destination_deletes(&info).await;
         let remote_mutated = if self.overlay() {
+            for s in &settled {
+                self.delete_queue.commit_settled(s);
+            }
             false
         } else {
-            self.rename_remote(&info).await?
+            let result = self.rename_remote(&info).await;
+            for s in &settled {
+                if result.is_ok() {
+                    self.delete_queue.commit_settled(s);
+                } else {
+                    // The add never landed: restore what we settled so the old
+                    // destination objects are not left behind (and a delete that
+                    // had already landed keeps its grace window). Skipped for a
+                    // path another caller reused in the meantime.
+                    self.delete_queue.restore_settled(s);
+                }
+            }
+            result?
         };
         let old_path = info.old_path.clone();
 
@@ -3847,7 +4039,47 @@ impl VirtualFs {
         Ok(info)
     }
 
-    /// Phase 2: send batch rename ops to the Hub (add new paths + delete old ones).
+    /// The destination paths the rename re-adds (the target itself, plus each
+    /// descendant file for a directory rename). These are exactly the paths
+    /// whose queued delete would remove what the rename is about to create.
+    fn rename_re_added_paths(info: &RenameInfo) -> Vec<String> {
+        let mut paths = vec![info.new_full_path.clone()];
+        if info.kind == InodeKind::File && !info.is_dirty {
+            return paths;
+        }
+        for (old_path, _) in &info.descendant_files {
+            let suffix = old_path.strip_prefix(&info.old_path).unwrap_or(old_path);
+            paths.push(format!("{}{}", info.new_full_path, suffix));
+        }
+        paths
+    }
+
+    /// Settle the delete state for the paths a rename is about to re-create,
+    /// returning what was settled so a failed remote rename can restore it (and
+    /// a successful one can clear the settles).
+    ///
+    /// Two things must be true before the remote add lands:
+    /// - a delete already *sent* for the destination must be finished, or the
+    ///   Hub can apply `delete a` after `add a` and lose the new file;
+    /// - the tombstone must be gone, including a *confirmed* one: it lingers for
+    ///   `TOMBSTONE_GRACE`, and a listing reconciliation in that window would
+    ///   drop the freshly renamed entry from the mount (`rm a && mv b a`).
+    ///
+    /// Only paths the rename re-adds are touched. Cancelling the whole
+    /// destination prefix (the previous behaviour) also dropped deletes for
+    /// destination files the rename does not re-create, so
+    /// `rm -rf dst && mv src dst` left `dst/old` on the Hub forever.
+    async fn rename_settle_destination_deletes(&self, info: &RenameInfo) -> Vec<SettledDelete> {
+        let mut settled = Vec::new();
+        for path in Self::rename_re_added_paths(info) {
+            settled.push(self.delete_queue.cancel_and_settle(&path).await);
+        }
+        settled
+    }
+
+    /// Phase 2: send batch rename ops to the Hub (add new paths + delete old
+    /// ones).
+    ///
     /// Returns true if remote operations were actually sent, false if skipped
     /// (e.g. dirty file with no remote presence).
     async fn rename_remote(&self, info: &RenameInfo) -> VirtualFsResult<bool> {
@@ -3922,14 +4154,6 @@ impl VirtualFs {
         no_replace: bool,
     ) -> VirtualFsResult<Option<u64>> {
         self.negative_cache_remove(&info.new_full_path);
-        // Cancel any queued remote delete for the destination path (e.g. rm a && mv b a).
-        // For directories, also cancel descendant deletes (e.g. rm -rf dir && mv newdir dir).
-        if let Some(fm) = &self.flush_manager {
-            fm.cancel_delete(&info.new_full_path);
-            if info.kind == InodeKind::Directory {
-                fm.cancel_delete_prefix(&format!("{}/", info.new_full_path));
-            }
-        }
 
         let mut inodes = self.inode_table.write().expect("inodes poisoned");
 
@@ -4369,9 +4593,22 @@ impl StreamingChannel {
     }
 }
 
+/// Failure modes of `probe_targeted_dir`.
+enum ProbeError {
+    /// The path has no descendants: it is not a directory.
+    Miss,
+    Transient(crate::error::Error),
+}
+
 /// Outcome of `VirtualFs::head_probe`.
 enum HeadProbe {
     File(crate::hub_api::HeadFileInfo),
+    /// HEAD found the path but no size: the size is only authoritative in the
+    /// parent's listing.
+    Sizeless,
+    /// HEAD could not identify the path (404 also covers directories, and a
+    /// permanent error is not a miss): confirm with a listing of the path
+    /// itself.
     Inconclusive,
     Transient(crate::error::Error),
 }
