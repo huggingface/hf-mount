@@ -215,21 +215,22 @@ impl Filesystem for FuseAdapter {
     /// List directory entries. `offset` is the index of the last entry already returned;
     /// entries before it are skipped so the kernel can paginate large directories.
     fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
-        match self.runtime.block_on(self.virtual_fs.readdir(ino.0)) {
-            Ok(entries) => {
-                for (i, entry) in entries.into_iter().enumerate().skip(offset as usize) {
-                    let file_type = match entry.kind {
-                        InodeKind::File => FileType::RegularFile,
-                        InodeKind::Directory => FileType::Directory,
-                        InodeKind::Symlink => FileType::Symlink,
-                    };
-                    // (i + 1) is the offset cookie the kernel will pass back on the next call.
-                    if reply.add(INodeNo(entry.ino), (i + 1) as u64, file_type, entry.name) {
-                        break; // reply buffer full
-                    }
+        let result = self.runtime.block_on(self.virtual_fs.with_dir(ino.0, |inodes, dir| {
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            for (i, (child, name)) in dir.entries_from(start).enumerate() {
+                let Some(entry) = inodes.get(child) else { continue };
+                let file_type = match entry.kind {
+                    InodeKind::File => FileType::RegularFile,
+                    InodeKind::Directory => FileType::Directory,
+                    InodeKind::Symlink => FileType::Symlink,
+                };
+                if reply.add(INodeNo(child), offset + i as u64 + 1, file_type, name) {
+                    break;
                 }
-                reply.ok();
             }
+        }));
+        match result {
+            Ok(()) => reply.ok(),
             Err(e) => reply.error(Errno::from_i32(e)),
         }
     }

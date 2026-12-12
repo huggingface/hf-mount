@@ -254,34 +254,37 @@ impl NFSFileSystem for NFSAdapter {
         start_after: fileid3,
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3> {
-        let entries = self.virtual_fs.readdir(dirid).await.map_err(errno_to_nfs)?;
-        let skip = if start_after > 0 {
-            entries
-                .iter()
-                .position(|e| e.ino == start_after)
-                .map(|i| i + 1)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let page: Vec<DirEntry> = entries[skip..]
-            .iter()
-            .take(max_entries)
-            .map(|e| {
-                let attr = self
-                    .virtual_fs
-                    .getattr(e.ino)
-                    .map(|a| vfs_attr_to_nfs(&a))
-                    .unwrap_or_default();
-                DirEntry {
-                    fileid: e.ino,
-                    name: e.name.clone().into_bytes().into(),
-                    attr,
+        self.virtual_fs
+            .with_dir(dirid, |inodes, dir| {
+                let offset = if start_after == 0 {
+                    0
+                // At the root "." and ".." share a cookie. Resume after both.
+                } else if start_after == dir.parent {
+                    2
+                } else if start_after == dirid {
+                    1
+                } else {
+                    2 + dir.children.partition_point(|c| c.ino <= start_after)
+                };
+                let remaining = dir.children.len() + 2 - offset;
+                let mut entries = Vec::with_capacity(max_entries.min(remaining));
+                for (fileid, name) in dir.entries_from(offset).take(max_entries) {
+                    if let Some(child) = inodes.get(fileid) {
+                        inodes.touch(fileid);
+                        entries.push(DirEntry {
+                            fileid,
+                            name: name.as_bytes().to_vec().into(),
+                            attr: vfs_attr_to_nfs(&self.virtual_fs.make_vfs_attr(child)),
+                        });
+                    }
+                }
+                ReadDirResult {
+                    entries,
+                    end: max_entries >= remaining,
                 }
             })
-            .collect();
-        let end = skip + page.len() >= entries.len();
-        Ok(ReadDirResult { entries: page, end })
+            .await
+            .map_err(errno_to_nfs)
     }
 
     // ── Write operations ────────────────────────────────────────────────
@@ -1121,6 +1124,37 @@ fn nfstime_to_system_time(t: nfstime3) -> SystemTime {
 mod tests {
     use super::*;
     use crate::test_mocks::{MockHub, MockXet, TestOpts, make_test_vfs};
+
+    #[test]
+    fn readdir_resumes_after_a_removed_cookie() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let hub = MockHub::new();
+        for name in ["a", "b", "c"] {
+            hub.add_file(name, 42, Some(name), None);
+        }
+        let vfs = make_test_vfs(hub.clone(), MockXet::new(), TestOpts::default(), &rt);
+        let nfs = NFSAdapter::new(vfs.clone(), false);
+        let root = nfs.root_dir();
+        rt.block_on(async {
+            let dots = nfs.readdir(root, 0, 2).await.unwrap();
+            assert!(!dots.end);
+            assert_eq!(dots.entries[1].name.0, b"..");
+            let page = nfs.readdir(root, dots.entries[1].fileid, 1).await.unwrap();
+            assert_eq!(page.entries[0].name.0, b"a");
+            assert_eq!(page.entries[0].attr.size, 42);
+            assert!(!page.end);
+
+            vfs.unlink(root, "a").await.unwrap();
+            let rest = nfs.readdir(root, page.entries[0].fileid, 2).await.unwrap();
+            assert_eq!(rest.entries[0].name.0, b"b");
+            assert_eq!(rest.entries[1].name.0, b"c");
+            assert!(rest.end);
+            let eof = nfs.readdir(root, rest.entries[1].fileid, usize::MAX).await.unwrap();
+            assert!(eof.end && eof.entries.is_empty());
+            assert_eq!(hub.list_tree_call_count(), 1);
+            assert_eq!(hub.head_file_call_count(), 0);
+        });
+    }
 
     /// Regression: a WRITE that arrives after a prior READ has populated the
     /// pool with a Lazy/read-only handle must NOT surface as `NFS3ERR_STALE`.

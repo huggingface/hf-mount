@@ -786,7 +786,7 @@ impl VirtualFs {
 
     // ── Helpers ─────────────────────────────────────────────────────────
 
-    fn make_vfs_attr(&self, entry: &InodeEntry) -> VirtualFsAttr {
+    pub(crate) fn make_vfs_attr(&self, entry: &InodeEntry) -> VirtualFsAttr {
         let perm = if self.read_only {
             match entry.kind {
                 InodeKind::File => 0o444,
@@ -816,23 +816,11 @@ impl VirtualFs {
     }
 
     /// Revalidate a remote file by checking the Hub for metadata changes.
-    /// Skips HEAD if the inode was validated within `metadata_ttl`.
+    /// The caller checks the metadata TTL before taking a snapshot.
     /// If the file's xet_hash changed, updates the inode and invalidates kernel cache.
     /// If the file was deleted (404), removes the inode.
     /// On network errors, silently returns (graceful degradation).
     async fn revalidate_file(&self, ino: u64, full_path: &str, current_hash: Option<&str>, current_etag: Option<&str>) {
-        // When serve_lookup_from_cache is true, skip HEAD if recently validated.
-        // When false (minimal mode), always HEAD on every lookup.
-        if self.serve_lookup_from_cache {
-            let inodes = self.inode_table.read().expect("inodes poisoned");
-            if let Some(entry) = inodes.get(ino)
-                && let Some(last) = entry.last_revalidated
-                && last.elapsed() < self.metadata_ttl
-            {
-                return;
-            }
-        }
-
         let remote = match self.hub_client.head_file(full_path).await {
             Ok(r) => r,
             Err(e) => {
@@ -980,14 +968,17 @@ impl VirtualFs {
         };
 
         let mut inodes = self.inode_table.write().expect("inodes poisoned");
-        match inodes.get(parent_ino) {
-            Some(e) if self.listing_is_fresh(e) => return Ok(false),
-            Some(e) if e.kind != InodeKind::Directory => return Err(libc::ENOTDIR),
-            None => return Err(libc::ENOENT),
-            _ => {}
+        let parent = inodes.get(parent_ino).ok_or(libc::ENOENT)?;
+        if self.listing_is_fresh(parent) {
+            return Ok(false);
         }
-        let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if parent.kind != InodeKind::Directory {
+            return Err(libc::ENOTDIR);
+        }
+        // Only previously cached children can go stale. A cold listing needs no set.
+        let mut stale: std::collections::BTreeSet<_> = parent.children.iter().map(|c| c.ino).collect();
+        inodes.reserve_children(parent_ino, entries.len());
+        let mut seen_dirs = std::collections::HashSet::new();
         // Entries skipped for a rename in flight: the listing stays stale, so
         // the next lookup after the rename re-lists and sees them.
         let mut skipped_rename = false;
@@ -1001,10 +992,10 @@ impl VirtualFs {
             // Convert absolute bucket path to path relative to current directory.
             // e.g. prefix="models" → "models/bert/config.json" → "bert/config.json"
             let rel_path = if prefix.is_empty() {
-                entry.path.clone()
+                entry.path.as_str()
             } else {
                 match crate::hub_api::strict_descendant_rel(&entry.path, &prefix) {
-                    Some(rel) => rel.to_string(),
+                    Some(rel) => rel,
                     // list_tree guarantees strict descendants; skip defensively.
                     None => continue,
                 }
@@ -1014,15 +1005,10 @@ impl VirtualFs {
                 // Nested path → create the immediate subdirectory only (lazy-loaded later)
                 let dir_name = &rel_path[..slash_pos];
                 if seen_dirs.insert(dir_name.to_string()) {
-                    let dir_full_path = if prefix.is_empty() {
-                        dir_name.to_string()
-                    } else {
-                        format!("{}/{}", prefix, dir_name)
-                    };
-                    inodes.insert(
+                    let ino = inodes.insert(
                         parent_ino,
                         dir_name.to_string(),
-                        dir_full_path,
+                        inode::child_path(&prefix, dir_name),
                         InodeKind::Directory,
                         0,
                         self.hub_client.default_mtime(),
@@ -1031,6 +1017,7 @@ impl VirtualFs {
                         self.uid,
                         self.gid,
                     );
+                    stale.remove(&ino);
                 }
             } else {
                 let kind = if entry.entry_type == "directory" {
@@ -1062,8 +1049,7 @@ impl VirtualFs {
                     self.uid,
                     self.gid,
                 );
-                let rel_name = rel_path.to_string();
-                seen_names.insert(rel_name);
+                stale.remove(&ino);
                 if let Some(oid) = entry.oid
                     && let Some(e) = inodes.get_mut(ino)
                 {
@@ -1076,34 +1062,18 @@ impl VirtualFs {
         // in the Hub listing. Skip dirty files (local writes take precedence),
         // files with open handles (in-flight reads/writes), and directories
         // created locally (an empty directory has no Hub object to be listed).
-        if let Some(parent) = inodes.get(parent_ino) {
-            let stale: Vec<u64> = parent
-                .children
-                .iter()
-                .filter(|c| {
-                    let in_listing = seen_names.contains(&*c.name) || seen_dirs.contains(&*c.name);
-                    if in_listing {
-                        return false;
-                    }
-                    inodes
-                        .get(c.ino)
-                        .is_some_and(|e| !inodes.is_held_locally(e) && !e.created_locally)
-                })
-                .map(|c| c.ino)
-                .collect();
-            for ino in stale {
-                if !inodes.has_dirty_or_open_descendants(ino) && !inodes.has_locally_created_descendants(ino) {
-                    inodes.remove(ino);
-                }
+        for ino in stale {
+            if inodes.get(ino).is_some_and(|e| !e.created_locally)
+                && !inodes.has_dirty_or_open_descendants(ino)
+                && !inodes.has_locally_created_descendants(ino)
+            {
+                inodes.remove(ino);
             }
         }
 
         self.merge_overlay_entries(&mut inodes, parent_ino);
 
         if let Some(parent) = inodes.get_mut(parent_ino) {
-            // Vec growth doubles capacity; for a one-shot readdir of a stable
-            // directory we'd otherwise keep ~50% slack forever. Trim now,
-            // since regrowth on rare child mutations is cheap.
             parent.children.shrink_to_fit();
             if !skipped_rename {
                 parent.children_loaded_at = Some(Instant::now());
@@ -1470,7 +1440,6 @@ impl VirtualFs {
         // Fast path: children already loaded → lookup directly, no allocation needed.
         // Revalidation info extracted from the lock scope so we can await outside it.
         enum FastResult {
-            Hit(VirtualFsAttr),
             NeedsRevalidation {
                 ino: u64,
                 full_path: Arc<str>,
@@ -1503,19 +1472,23 @@ impl VirtualFs {
             // the dir was removed or replaced remotely (files revalidate
             // individually via HEAD, dirs don't).
             match inodes.lookup_child(parent, name) {
-                // Clean cached file: HEAD-revalidate (gated by `metadata_ttl`)
-                // so size/hash/mtime stay fresh between poll cycles.
-                Some(entry) if entry.kind == InodeKind::File && !entry.is_dirty() => FastResult::NeedsRevalidation {
-                    ino: entry.inode,
-                    full_path: entry.full_path.clone(),
-                    current_hash: entry.xet_hash.clone(),
-                    current_etag: entry.etag.clone(),
-                },
-                // Either a dirty file (local writes win until flushed) or any
-                // entry under a freshly listed parent we can trust as-is.
-                Some(entry) if entry.kind == InodeKind::File || self.listing_is_fresh(parent_entry) => {
-                    FastResult::Hit(self.make_vfs_attr(entry))
+                Some(entry) if entry.kind == InodeKind::File => {
+                    // Check freshness before cloning the path and hashes.
+                    let fresh = self.serve_lookup_from_cache
+                        && entry
+                            .last_revalidated
+                            .is_some_and(|last| last.elapsed() < self.metadata_ttl);
+                    if entry.is_dirty() || fresh {
+                        return Ok(self.make_vfs_attr(entry));
+                    }
+                    FastResult::NeedsRevalidation {
+                        ino: entry.inode,
+                        full_path: entry.full_path.clone(),
+                        current_hash: entry.xet_hash.clone(),
+                        current_etag: entry.etag.clone(),
+                    }
                 }
+                Some(entry) if self.listing_is_fresh(parent_entry) => return Ok(self.make_vfs_attr(entry)),
                 // Cached non-file under an unloaded or stale parent: we can't
                 // HEAD-probe a directory to check it still exists (resolve
                 // endpoint only serves files), so defer to the slow path which lists.
@@ -1545,7 +1518,6 @@ impl VirtualFs {
         }; // inodes lock dropped here
 
         match fast {
-            FastResult::Hit(attr) => return Ok(attr),
             FastResult::NeedsRevalidation {
                 ino,
                 full_path,
@@ -1931,37 +1903,33 @@ impl VirtualFs {
         }
     }
 
-    pub async fn readdir(&self, ino: u64) -> VirtualFsResult<Vec<VirtualFsDirEntry>> {
+    /// Only fill the caller's buffer under the read lock. Send it after returning.
+    pub(crate) async fn with_dir<T>(
+        &self,
+        ino: u64,
+        read: impl FnOnce(&InodeTable, &InodeEntry) -> T,
+    ) -> VirtualFsResult<T> {
         debug!("readdir: ino={}", ino);
-
         self.ensure_children_loaded(ino).await?;
-
         let inodes = self.inode_table.read().expect("inodes poisoned");
-        let entry = inodes.get(ino).ok_or(libc::ENOENT)?;
+        Ok(read(&inodes, inodes.get(ino).ok_or(libc::ENOENT)?))
+    }
 
-        let mut entries = Vec::with_capacity(2 + entry.children.len());
-        entries.push(VirtualFsDirEntry {
-            ino,
-            kind: InodeKind::Directory,
-            name: ".".to_string(),
-        });
-        entries.push(VirtualFsDirEntry {
-            ino: entry.parent,
-            kind: InodeKind::Directory,
-            name: "..".to_string(),
-        });
-
-        for child_ref in &entry.children {
-            if let Some(child) = inodes.get(child_ref.ino) {
-                entries.push(VirtualFsDirEntry {
-                    ino: child.inode,
-                    kind: child.kind,
-                    name: child_ref.name.to_string(),
-                });
+    pub async fn readdir(&self, ino: u64) -> VirtualFsResult<Vec<VirtualFsDirEntry>> {
+        self.with_dir(ino, |inodes, dir| {
+            let mut entries = Vec::with_capacity(dir.children.len() + 2);
+            for (ino, name) in dir.entries_from(0) {
+                if let Some(entry) = inodes.get(ino) {
+                    entries.push(VirtualFsDirEntry {
+                        ino,
+                        kind: entry.kind,
+                        name: name.to_owned(),
+                    });
+                }
             }
-        }
-
-        Ok(entries)
+            entries
+        })
+        .await
     }
 
     pub async fn open(&self, ino: u64, writable: bool, truncate: bool, pid: Option<u32>) -> VirtualFsResult<u64> {
@@ -3990,8 +3958,7 @@ impl VirtualFs {
         if info.kind == InodeKind::Directory {
             let mut stack = vec![info.ino];
             while let Some(dir_ino) = stack.pop() {
-                let children: Vec<inode::DirChild> =
-                    inodes.get(dir_ino).map(|e| e.children.clone()).unwrap_or_default();
+                let children = inodes.get(dir_ino).map(|e| e.children.clone()).unwrap_or_default();
                 for child_ref in children {
                     if let Some(child) = inodes.get(child_ref.ino) {
                         match child.kind {
