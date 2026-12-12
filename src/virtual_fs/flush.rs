@@ -370,6 +370,47 @@ struct FlushItem {
     prev_xet_hash: Option<String>,
 }
 
+async fn upload_chunks(xet: &dyn XetOps, items: &[FlushItem]) -> Result<Vec<XetFileInfo>> {
+    const CHUNK_SIZE: usize = 500;
+    const MAX_UPLOADS: usize = 8;
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+    let mut results = Vec::with_capacity(items.len());
+    let mut chunks = items.chunks(CHUNK_SIZE).peekable();
+    while chunks.peek().is_some() {
+        let mut uploads = Vec::new();
+        let mut bytes = 0u64;
+        while uploads.len() < MAX_UPLOADS
+            && let Some(&chunk) = chunks.peek()
+        {
+            let size: u64 = chunk.iter().map(|item| item.size).sum();
+            // Always admit the first chunk, even when it exceeds the budget.
+            if !uploads.is_empty() && bytes.saturating_add(size) > MAX_BYTES {
+                break;
+            }
+            chunks.next();
+            bytes += size;
+            uploads.push(async move {
+                let paths: Vec<_> = chunk.iter().map(|item| item.staging_path.as_path()).collect();
+                let files = upload_with_timeout(xet, &paths, size).await?;
+                if files.len() != chunk.len() {
+                    return Err(Error::Xet(format!(
+                        "upload returned {} results for {} files",
+                        files.len(),
+                        chunk.len()
+                    )));
+                }
+                Ok(files)
+            });
+        }
+        // Keep input order and finish all active reads before releasing staging locks on error.
+        for files in futures::future::join_all(uploads).await {
+            results.extend(files?);
+        }
+    }
+    Ok(results)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn flush_batch(
     pending: Vec<u64>,
@@ -446,39 +487,18 @@ async fn flush_batch(
         return;
     }
 
-    // Upload in chunks to bound FD usage (xet-core opens all staging files per
-    // upload session), but accumulate all batch ops for a single Hub commit to
-    // preserve the global adds-before-deletes ordering required by the Hub API.
-    const UPLOAD_CHUNK_SIZE: usize = 500;
-    let mut upload_results = Vec::with_capacity(to_flush.len());
-
-    for (chunk_idx, chunk) in to_flush.chunks(UPLOAD_CHUNK_SIZE).enumerate() {
-        let staging_paths: Vec<&Path> = chunk.iter().map(|item| item.staging_path.as_path()).collect();
-        let bytes: u64 = chunk.iter().map(|item| item.size).sum();
-        match upload_with_timeout(xet_sessions, &staging_paths, bytes).await {
-            Ok(results) => {
-                assert_eq!(
-                    results.len(),
-                    chunk.len(),
-                    "upload_files returned {} results for {} inputs",
-                    results.len(),
-                    chunk.len()
-                );
-                upload_results.extend(results);
+    let upload_results = match upload_chunks(xet_sessions, &to_flush).await {
+        Ok(files) => files,
+        Err(e) => {
+            error!("Batch upload failed, aborting flush: {}", e);
+            let msg = format!("upload failed: {e}");
+            let mut errs = flush_errors.lock().expect("flush_errors poisoned");
+            for item in &to_flush {
+                errs.insert(item.ino, msg.clone());
             }
-            Err(e) => {
-                // Abort the entire batch: committing partial results could apply
-                // deletes without the corresponding adds from this failed chunk.
-                error!("Batch upload failed (chunk {}), aborting flush: {}", chunk_idx, e);
-                let msg = format!("upload failed: {e}");
-                let mut errs = flush_errors.lock().expect("flush_errors poisoned");
-                for item in &to_flush {
-                    errs.insert(item.ino, msg.clone());
-                }
-                return;
-            }
+            return;
         }
-    }
+    };
 
     // Uploads are done — drop the staging locks so unlink/truncate and the
     // gc() calls below (which acquire the same per-inode locks) can proceed.
@@ -590,4 +610,35 @@ async fn flush_batch(
         "Batch flush completed: {} file(s) committed, {} unchanged, {} staging file(s) reclaimed",
         changed_count, unchanged_count, gc_count
     );
+}
+
+#[tokio::test]
+async fn upload_chunks_preserves_order_and_limits_parallel_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    std::fs::write(&path, b"x").unwrap();
+    let mut items: Vec<_> = (0..501)
+        .map(|ino| FlushItem {
+            ino,
+            full_path: ino.to_string(),
+            staging_path: path.clone(),
+            pending_deletes: Vec::new(),
+            dirty_generation: 1,
+            size: 1,
+            prev_xet_hash: None,
+        })
+        .collect();
+
+    for (first_size, last_hash) in [(1, "mock_hash_1"), (64 * 1024 * 1024, "mock_hash_501")] {
+        items[0].size = first_size;
+        let xet = crate::test_mocks::MockXet::new();
+        let gate = xet.install_upload_gate();
+        let mut upload = std::pin::pin!(upload_chunks(xet.as_ref(), &items));
+        // Block chunk one. Chunk two can finish first only if it fits the budget.
+        assert!(futures::poll!(&mut upload).is_pending());
+        gate.release.notify_one();
+        let files = upload.await.unwrap();
+        assert_eq!(files.len(), items.len());
+        assert_eq!(files[500].hash(), last_hash);
+    }
 }
