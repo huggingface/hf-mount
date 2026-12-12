@@ -295,9 +295,8 @@ pub struct VirtualFs {
     direct_io: bool,
     /// Read-ahead memory shared by the remote readers of all open handles.
     read_ahead_budget: Arc<ReadAheadBudget>,
-    /// Optional whole-file cache. When `Some`, opens hit the local copy if the
-    /// xet hash is already populated; misses kick a background populate so the
-    /// next open is fast. Mutually exclusive with xet-core's chunk cache.
+    /// A miss starts a background fill. The same handle can use the completed
+    /// file on later reads without waiting for another open.
     file_cache: Option<Arc<FileCache>>,
 }
 
@@ -2297,6 +2296,7 @@ impl VirtualFs {
             self.read_fetch_timeout,
             self.direct_io,
             self.read_ahead_budget.clone(),
+            self.file_cache.as_ref().filter(|fc| fc.fits(size)).cloned(),
         );
         let file_handle = self.alloc_file_handle();
         self.inode_table.read().expect("inodes poisoned").bump_open_handles(ino);

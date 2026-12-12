@@ -159,13 +159,19 @@ fn streaming_write_happy_path() {
 #[test]
 fn file_cache_counts_the_bytes_read() {
     let hub = MockHub::new();
-    let content = vec![b'f'; 4096];
+    let mut content = vec![b'f'; 4 << 20];
+    let tail = content.len() - 16;
+    content[tail..].fill(b't');
     hub.add_file("big.bin", content.len() as u64, Some("hash1"), None);
     let xet = MockXet::new();
     xet.add_file("hash1", &content);
     let cache_dir = tempfile::tempdir().unwrap();
     let file_cache = crate::file_cache::FileCache::new(cache_dir.path(), 1 << 30).unwrap();
-    let rt = new_runtime();
+    // Only run the background fill once the first read has started.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let opts = TestOpts {
         file_cache: Some(file_cache.clone()),
         ..TestOpts::default()
@@ -175,11 +181,12 @@ fn file_cache_counts_the_bytes_read() {
     rt.block_on(async {
         let ino = vfs.lookup(ROOT_INODE, "big.bin").await.unwrap().ino;
 
-        // First open: a miss, read lazily from remote while the cache fills.
+        // Keep the mapping open while a separate handle reads the header.
         let fh = vfs.open(ino, false, false, None).await.unwrap();
-        let (data, _) = vfs.read(fh, 0, 100).await.unwrap();
-        assert_eq!(data.len(), 100);
-        vfs.release(fh).await.unwrap();
+        let header = vfs.open(ino, false, false, None).await.unwrap();
+        let (data, _) = vfs.read(header, 0, 100).await.unwrap();
+        assert_eq!(&data[..], &content[..100]);
+        vfs.release(header).await.unwrap();
         for _ in 0..100 {
             if file_cache.contains("hash1").await {
                 break;
@@ -188,13 +195,34 @@ fn file_cache_counts_the_bytes_read() {
         }
         assert!(file_cache.contains("hash1").await, "the background populate finished");
 
-        // Second open: a hit; only the 10 bytes read count, not the 4 KiB file.
-        let fh = vfs.open(ino, false, false, None).await.unwrap();
-        let (data, _) = vfs.read(fh, 50, 10).await.unwrap();
-        assert_eq!(data.len(), 10);
-        vfs.release(fh).await.unwrap();
+        // A read outside the header window comes from the completed fill.
+        let fetched_tail = || {
+            xet.stream_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(_, end, _)| end > tail as u64)
+        };
+        let (data, eof) = vfs.read(fh, tail as u64, 16).await.unwrap();
+        assert_eq!(&data[..], &content[tail..]);
+        assert!(eof);
+        assert!(!fetched_tail());
+        assert_eq!(file_cache.stats.snapshot(), [0, 2, 16, 0]);
 
-        assert_eq!(file_cache.stats.snapshot(), [1, 1, 10, 0]);
+        // A warm open still gets its own fd, which survives eviction.
+        let warm = vfs.open(ino, false, false, None).await.unwrap();
+        file_cache.forget("hash1").await;
+        let (data, _) = vfs.read(warm, 50, 10).await.unwrap();
+        assert_eq!(data.len(), 10);
+        vfs.release(warm).await.unwrap();
+
+        // The original handle falls back to Xet after eviction.
+        let (data, eof) = vfs.read(fh, tail as u64, 100).await.unwrap();
+        assert_eq!(&data[..], &content[tail..]);
+        assert!(eof);
+        assert!(fetched_tail());
+        assert_eq!(file_cache.stats.snapshot(), [1, 2, 26, 0]);
+        vfs.release(fh).await.unwrap();
     });
 }
 

@@ -151,7 +151,11 @@ impl FileCache {
         // hash is a bug and would silently collide all such items in one shard.
         debug_assert!(hash.len() >= 2, "file_cache hash too short: {hash:?}");
         let prefix = if hash.len() >= 2 { &hash[..2] } else { "_" };
-        self.root.join(prefix).join(hash)
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + prefix.len() + hash.len() + 2);
+        path.push(&self.root);
+        path.push(prefix);
+        path.push(hash);
+        path
     }
 
     fn next_tick(&self) -> u64 {
@@ -163,6 +167,25 @@ impl FileCache {
             return false;
         }
         self.state.read().await.items.contains_key(hash)
+    }
+
+    pub(crate) fn fits(&self, size: u64) -> bool {
+        size <= self.capacity
+    }
+
+    /// Reuse a completed fill without counting a new open. Keep the fd only
+    /// for this read so eviction can reclaim the file while the handle lives.
+    pub(crate) fn open_populated(&self, hash: &str, size: u64) -> Option<fs::File> {
+        {
+            // Don't queue a range read behind a cache eviction.
+            let state = self.state.try_read().ok()?;
+            let item = state.items.get(hash)?;
+            if item.size != size {
+                return None;
+            }
+            item.last_access.store(self.next_tick(), Ordering::Relaxed);
+        }
+        fs::File::open(self.item_path(hash)).ok()
     }
 
     /// Open the cached file if present, bumping LRU. Returns `None` on miss.
@@ -228,7 +251,7 @@ impl FileCache {
         // immediately evicted (taking warm entries down with them), so skip
         // them entirely. The post-download size check below is the safety net
         // when `expected_size` was unknown.
-        if expected_size.is_some_and(|s| s > self.capacity) {
+        if expected_size.is_some_and(|s| !self.fits(s)) {
             return Ok(());
         }
 
