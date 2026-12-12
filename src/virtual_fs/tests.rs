@@ -944,6 +944,16 @@ fn lookup_ttl_skips_head_within_window() {
         // Within TTL: HEAD skipped, stale size returned
         let attr = vfs.lookup(ROOT_INODE, "cached.txt").await.unwrap();
         assert_eq!(attr.size, 100);
+        assert_eq!(hub.head_file_call_count(), 0);
+
+        vfs.inode_table
+            .write()
+            .unwrap()
+            .get_mut(attr.ino)
+            .unwrap()
+            .last_revalidated = None;
+        assert_eq!(vfs.lookup(ROOT_INODE, "cached.txt").await.unwrap().size, 200);
+        assert_eq!(hub.head_file_call_count(), 1);
     });
 }
 
