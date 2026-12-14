@@ -32,6 +32,9 @@ jobs:
     permissions:
       contents: write
     if: github.event_name == 'workflow_dispatch'
+    # RELEASE_DEPLOY_KEY bypasses the main ruleset: keep it in an
+    # environment that only main can use, not in repository secrets.
+    environment: release
     runs-on: ubuntu-22.04
     outputs:
       new_tag: ${{ steps.version.outputs.tag }}
