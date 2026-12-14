@@ -126,13 +126,23 @@ jobs:
       - name: Commit, tag, and push
         env:
           NEW_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_DEPLOY_KEY: ${{ secrets.RELEASE_DEPLOY_KEY }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock
           git commit -m "chore: release ${NEW_TAG}"
           git tag "${NEW_TAG}"
-          git push origin main --tags
+          # The main ruleset only lets deploy keys push without a PR.
+          # The tag stays on GITHUB_TOKEN: a deploy key push would start a
+          # second Release run from the `push: tags` trigger.
+          key_file="${RUNNER_TEMP}/release_deploy_key"
+          install -m 600 /dev/null "${key_file}"
+          printf '%s\n' "${RELEASE_DEPLOY_KEY}" > "${key_file}"
+          git -c core.sshCommand="ssh -i ${key_file} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            push git@github.com:${{ github.repository }}.git HEAD:main
+          rm -f "${key_file}"
+          git push origin "${NEW_TAG}"
 
   build-linux:
     permissions:
