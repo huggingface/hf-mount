@@ -1,4 +1,4 @@
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -149,7 +149,9 @@ pub struct InodeEntry {
     /// later one: such a report must not roll the file back. `None` for files
     /// this mount never committed or not within `RECENT_COMMIT_TTL`.
     pub recent_commits: Option<Box<(Instant, Vec<String>)>>,
-    pub children: Vec<DirChild>,
+    /// In inode order for NFS continuation cookies. Removing a prefix during
+    /// a directory walk should not shift the remaining siblings on every unlink.
+    pub children: VecDeque<DirChild>,
     /// Name → ino lookup for `lookup_child`. Kept in sync with `children`
     /// via the `add_child` / `remove_child_*` helpers so a directory with
     /// thousands of entries doesn't pay O(N) on every dentry probe.
@@ -169,29 +171,41 @@ impl InodeEntry {
         self.dirty_generation > 0
     }
 
-    /// Append a child to this directory and register it in the lookup index.
-    /// `name` is moved into both structures (shared `Arc`).
     pub fn add_child(&mut self, ino: u64, name: Arc<str>) {
         self.child_index.insert(name.clone(), ino);
-        self.children.push(DirChild { ino, name });
+        // New inode numbers are monotonic. Only a rename can insert an older one.
+        let child = DirChild { ino, name };
+        if self.children.back().is_some_and(|last| last.ino > ino) {
+            let pos = self.children.partition_point(|c| c.ino < ino);
+            self.children.insert(pos, child);
+        } else {
+            self.children.push_back(child);
+        }
     }
 
-    /// Remove a child by ino. Returns the removed name (for callers that
-    /// need to fix up external state).
     pub fn remove_child_by_ino(&mut self, ino: u64) -> Option<Arc<str>> {
-        let pos = self.children.iter().position(|c| c.ino == ino)?;
-        let removed = self.children.remove(pos);
+        let pos = self.children.binary_search_by_key(&ino, |c| c.ino).ok()?;
+        let removed = self.children.remove(pos)?;
         self.child_index.remove(&removed.name);
         Some(removed.name)
     }
 
-    /// Remove a child by name. Returns the removed ino.
     pub fn remove_child_by_name(&mut self, name: &str) -> Option<u64> {
-        let ino = self.child_index.remove(name)?;
-        if let Some(pos) = self.children.iter().position(|c| c.ino == ino) {
-            self.children.remove(pos);
-        }
+        let ino = *self.child_index.get(name)?;
+        self.remove_child_by_ino(ino)?;
         Some(ino)
+    }
+
+    pub(crate) fn entries_from(&self, offset: usize) -> impl Iterator<Item = (u64, &str)> {
+        [(self.inode, "."), (self.parent, "..")]
+            .into_iter()
+            .skip(offset.min(2))
+            .chain(
+                self.children
+                    .iter()
+                    .skip(offset.saturating_sub(2))
+                    .map(|c| (c.ino, c.name.as_ref())),
+            )
     }
 
     /// Drop excess capacity from both child stores after a bulk removal.
@@ -349,7 +363,7 @@ impl InodeTable {
             children_from_remote: false,
             created_locally: false,
             recent_commits: None,
-            children: Vec::new(),
+            children: VecDeque::new(),
             child_index: HashMap::new(),
             pending_deletes: Vec::new(),
             last_revalidated: None,
@@ -612,6 +626,18 @@ impl InodeTable {
         self.path_to_inode.get(path).and_then(|ino| self.inodes.get(ino))
     }
 
+    /// Reserve only the expected growth, including when refreshing a partial listing.
+    pub(super) fn reserve_children(&mut self, parent: u64, count: usize) {
+        let Some(dir) = self.inodes.get_mut(&parent) else {
+            return;
+        };
+        let additional = count.saturating_sub(dir.children.len());
+        dir.children.reserve_exact(additional);
+        dir.child_index.reserve(additional);
+        self.inodes.reserve(additional);
+        self.path_to_inode.reserve(additional);
+    }
+
     /// Find a child of `parent` by name. O(1) via `child_index`.
     pub fn lookup_child(&self, parent: u64, name: &str) -> Option<&InodeEntry> {
         let parent_entry = self.inodes.get(&parent)?;
@@ -693,7 +719,7 @@ impl InodeTable {
             children_from_remote: false,
             created_locally: false,
             recent_commits: None,
-            children: Vec::new(),
+            children: VecDeque::new(),
             child_index: HashMap::new(),
             pending_deletes: Vec::new(),
             last_revalidated: Some(Instant::now()),
@@ -1029,19 +1055,9 @@ impl InodeTable {
     /// Returns `(inode_removed, entry_snapshot)` where `inode_removed` is true
     /// if nlink reached 0 and the inode was fully removed.
     pub fn unlink_one(&mut self, parent: u64, name: &str) -> Option<(bool, InodeEntry)> {
-        // Find child ino and build full_path in a single parent lookup
-        let (child_ino, full_path) = {
-            let parent_entry = self.inodes.get(&parent)?;
-            let ino = *parent_entry.child_index.get(name)?;
-            let path = child_path(&parent_entry.full_path, name);
-            (ino, path)
-        };
-
-        if let Some(parent_entry) = self.inodes.get_mut(&parent) {
-            parent_entry.remove_child_by_name(name);
-        }
-
-        self.path_to_inode.remove(full_path.as_str());
+        let dir = self.inodes.get_mut(&parent)?;
+        let child_ino = dir.remove_child_by_name(name)?;
+        self.path_to_inode.remove(child_path(&dir.full_path, name).as_str());
 
         // Decrement nlink
         let entry_snapshot = {
@@ -2682,6 +2698,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn readdir_offsets_after_unlink_and_rename() {
+        let mut table = InodeTable::new(false);
+        let a = mk_file(&mut table, "a");
+        let b = mk_file(&mut table, "b");
+        mk_file(&mut table, "c");
+        table.remove(a);
+        table.move_child(b, ROOT_INODE, "b", ROOT_INODE, "d");
+        table.update_subtree_paths(b, "d".into());
+        let dir = table.get(ROOT_INODE).unwrap();
+        let names = |offset| dir.entries_from(offset).map(|(_, name)| name).collect::<Vec<_>>();
+        assert_eq!(names(0), [".", "..", "d", "c"]);
+        assert_eq!(names(1), ["..", "d", "c"]);
+        assert_eq!(names(3), ["c"]);
+        assert!(names(4).is_empty());
+        assert!(names(usize::MAX).is_empty());
+        assert_child_index_consistent(&table);
     }
 
     #[test]
