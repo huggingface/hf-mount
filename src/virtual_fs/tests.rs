@@ -966,6 +966,7 @@ fn lookup_ttl_skips_head_within_window() {
                 etag: None,
                 size: Some(200),
                 last_modified: None,
+                mode: None,
             }),
         );
 
@@ -1104,6 +1105,7 @@ fn lookup_miss_finds_remotely_added_file() {
                 etag: None,
                 size: Some(9),
                 last_modified: None,
+                mode: None,
             }),
         );
 
@@ -1324,6 +1326,7 @@ fn lookup_falls_back_to_list_when_head_has_no_size() {
             etag: None,
             size: None,
             last_modified: None,
+            mode: None,
         }),
     );
     let xet = MockXet::new();
@@ -1548,7 +1551,14 @@ fn poll_dirty_files_skipped() {
         }
 
         let mut inodes = vfs.inode_table.write().unwrap();
-        let updated = inodes.update_remote_file(ino, Some("new_hash".to_string()), None, 999, SystemTime::now());
+        let updated = inodes.update_remote_file(
+            ino,
+            Some("new_hash".to_string()),
+            None,
+            999,
+            Some(SystemTime::now()),
+            None,
+        );
         assert!(!updated);
         assert_eq!(inodes.get(ino).unwrap().xet_hash.as_deref(), Some("hash1"));
     });
@@ -2127,12 +2137,15 @@ fn writable_permissions() {
 }
 
 /// `dir_mode` / `file_mode` override the mode reported for remote-listed
-/// entries (including the root), while entries created through the mount
-/// keep the mode they were created with.
+/// entries (including the root). Directories created through the mount keep
+/// the mode they were created with; an explicit `file_mode` is added to the
+/// mode of every file, its own included.
 #[test]
 fn custom_remote_modes() {
     let hub = MockHub::new();
     hub.add_file("file.txt", 100, Some("hash1"), None);
+    hub.add_file("run.sh", 100, Some("hash2"), None);
+    hub.set_mode("run.sh", Some(0o100755));
     hub.add_dir("mydir");
     let xet = MockXet::new();
     let rt = new_runtime();
@@ -2141,7 +2154,7 @@ fn custom_remote_modes() {
         xet.clone(),
         TestOpts {
             dir_mode: 0o777,
-            file_mode: 0o666,
+            file_mode: Some(0o666),
             ..Default::default()
         },
         &rt,
@@ -2150,13 +2163,14 @@ fn custom_remote_modes() {
     rt.block_on(async {
         assert_eq!(vfs.getattr(ROOT_INODE).unwrap().perm, 0o777);
         assert_eq!(vfs.lookup(ROOT_INODE, "file.txt").await.unwrap().perm, 0o666);
+        assert_eq!(vfs.lookup(ROOT_INODE, "run.sh").await.unwrap().perm, 0o777);
         assert_eq!(vfs.lookup(ROOT_INODE, "mydir").await.unwrap().perm, 0o777);
 
         let (created, _fh) = vfs
             .create(ROOT_INODE, "new.txt", 0o640, 1001, 1001, None)
             .await
             .unwrap();
-        assert_eq!(created.perm, 0o640);
+        assert_eq!(created.perm, 0o666);
         assert_eq!(created.uid, 1001);
         let mkdir = vfs.mkdir(ROOT_INODE, "newdir", 0o750, 1001, 1001).await.unwrap();
         assert_eq!(mkdir.perm, 0o750);
@@ -2176,7 +2190,7 @@ fn custom_remote_modes_ignored_when_readonly() {
         TestOpts {
             read_only: true,
             dir_mode: 0o777,
-            file_mode: 0o666,
+            file_mode: Some(0o666),
             ..Default::default()
         },
         &rt,
@@ -2457,6 +2471,7 @@ fn open_readonly_empty_file() {
             etag: None,
             size: Some(0),
             last_modified: None,
+            mode: None,
         }),
     );
     let xet = MockXet::new();
@@ -2510,6 +2525,7 @@ fn open_readonly_http_download() {
             etag: Some("oid_abc".to_string()),
             size: Some(500),
             last_modified: None,
+            mode: None,
         }),
     );
     let xet = MockXet::new();
@@ -2537,6 +2553,7 @@ fn open_readonly_http_download_fail() {
             etag: Some("oid_abc".to_string()),
             size: Some(500),
             last_modified: None,
+            mode: None,
         }),
     );
     hub.fail_next_download();
@@ -2968,6 +2985,7 @@ fn unlink_cleans_staging() {
             etag: None,
             size: Some(0),
             last_modified: None,
+            mode: None,
         }),
     );
     let xet = MockXet::new();
@@ -3095,6 +3113,8 @@ fn follow_change(path: &str, op: FollowOp) -> FollowChange {
         xet_hash: None,
         uploaded_at: None,
         mtime: None,
+        mtime_nanos: None,
+        mode: None,
     }
 }
 
@@ -3185,14 +3205,24 @@ fn follow_update_applies_in_place_and_merges_fields() {
             assert_eq!(entry.xet_hash.as_deref(), Some("h2"));
         }
 
-        // Identical re-upload: only uploadedAt — hash and size unchanged.
+        let mtime_of = || vfs.inode_table.read().unwrap().get(attr.ino).unwrap().mtime;
+
+        // Identical re-upload: only uploadedAt — stored mtime is unchanged.
+        let mtime_before = mtime_of();
         let mut change = follow_change("file.txt", FollowOp::Update);
         change.uploaded_at = Some("2026-05-01T00:00:01Z".to_string());
         VirtualFs::apply_follow_changes(&[change], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
-        let mtime_after_reupload = vfs.inode_table.read().unwrap().get(attr.ino).unwrap().mtime;
+        assert_eq!(mtime_of(), mtime_before, "absent mtime must keep the current one");
+
+        // A re-upload that cleared the stored mtime shows uploadedAt.
+        let mut change = follow_change("file.txt", FollowOp::Update);
+        change.uploaded_at = Some("2026-05-01T00:00:02Z".to_string());
+        change.mtime = Some(None);
+        VirtualFs::apply_follow_changes(&[change], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        let mtime_after_reupload = mtime_of();
         assert_eq!(
             mtime_after_reupload,
-            crate::hub_api::mtime_from_str("2026-05-01T00:00:01Z")
+            crate::hub_api::mtime_from_str("2026-05-01T00:00:02Z")
         );
 
         // Size-only delta: no mtime nor uploadedAt keeps the current mtime.
@@ -3578,6 +3608,7 @@ fn revalidation_detects_hash_change() {
                 etag: None,
                 size: Some(200),
                 last_modified: None,
+                mode: None,
             }),
         );
 
@@ -3636,6 +3667,7 @@ fn revalidation_skips_dirty_files() {
                 etag: None,
                 size: Some(500),
                 last_modified: None,
+                mode: None,
             }),
         );
 
@@ -5103,6 +5135,7 @@ fn unlink_with_open_handle_cleans_open_files() {
             etag: None,
             size: Some(0),
             last_modified: None,
+            mode: None,
         }),
     );
     let xet = MockXet::new();
@@ -7120,6 +7153,7 @@ fn transient_429_does_not_poison_negative_cache() {
                 etag: Some("etag-ready".to_string()),
                 size: Some(0),
                 last_modified: None,
+                mode: None,
             }),
         );
 
@@ -7567,6 +7601,433 @@ fn rename_in_flight_is_safe_from_updates_prunes_and_entries_without_hash() {
         assert!(
             inodes.get_by_path("dst/sub/nohash.txt").is_some(),
             "file without hash lost"
+        );
+    });
+}
+
+// ── Stored file modes and nanosecond mtimes ─────────────────────────
+
+/// Extract the single batch op from a MockHub batch log.
+fn single_op(logs: &[Vec<BatchOp>]) -> &BatchOp {
+    assert_eq!(logs.len(), 1, "expected 1 batch, got {logs:?}");
+    assert_eq!(logs[0].len(), 1, "expected 1 op, got {:?}", logs[0]);
+    &logs[0][0]
+}
+
+/// Reconstruct a `SystemTime` from a batch op's `(mtime ms, mtimeNanos)` pair.
+fn sent_mtime(ms: u64, nanos: u32) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms) + Duration::from_nanos(nanos.into())
+}
+
+/// A stored mode replaces `--file-mode` (listing and HEAD paths); read-only
+/// mounts still strip the write bits.
+#[test]
+fn stored_mode_overrides_file_mode() {
+    let hub = MockHub::new();
+    hub.add_file("run.sh", 10, Some("h1"), None);
+    hub.set_mode("run.sh", Some(0o100755));
+    hub.add_file("plain.txt", 10, Some("h2"), None);
+    hub.add_file("sub/secret", 10, Some("h3"), None);
+    hub.set_mode("sub/secret", Some(0o100600));
+    let xet = MockXet::new();
+
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+    rt.block_on(async {
+        assert_eq!(vfs.lookup(ROOT_INODE, "run.sh").await.unwrap().perm, 0o755);
+        assert_eq!(vfs.lookup(ROOT_INODE, "plain.txt").await.unwrap().perm, 0o644);
+        // Point lookup under an unloaded subdir goes through HEAD (`X-File-Mode`).
+        let sub = vfs.lookup(ROOT_INODE, "sub").await.unwrap();
+        assert_eq!(vfs.lookup(sub.ino, "secret").await.unwrap().perm, 0o600);
+    });
+
+    let rt_ro = new_runtime();
+    let vfs_ro = make_test_vfs(
+        hub,
+        xet,
+        TestOpts {
+            read_only: true,
+            ..Default::default()
+        },
+        &rt_ro,
+    );
+    rt_ro.block_on(async {
+        assert_eq!(vfs_ro.lookup(ROOT_INODE, "run.sh").await.unwrap().perm, 0o555);
+        assert_eq!(vfs_ro.lookup(ROOT_INODE, "plain.txt").await.unwrap().perm, 0o444);
+        let sub = vfs_ro.lookup(ROOT_INODE, "sub").await.unwrap();
+        assert_eq!(vfs_ro.lookup(sub.ino, "secret").await.unwrap().perm, 0o400);
+    });
+}
+
+/// Setuid, setgid and sticky bits are never applied from remote modes or
+/// sent to the Hub.
+#[test]
+fn special_mode_bits_are_not_stored() {
+    let hub = MockHub::new();
+    hub.add_file("suid", 10, Some("h1"), None);
+    hub.set_mode("suid", Some(0o104755));
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        assert_eq!(vfs.lookup(ROOT_INODE, "suid").await.unwrap().perm, 0o755);
+
+        let (attr, fh) = vfs.create(ROOT_INODE, "local", 0o4755, 1000, 1000, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"x").await.unwrap();
+        vfs.flush(attr.ino, fh, None).await.unwrap();
+        vfs.release(fh).await.unwrap();
+
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::AddFile {
+                    mode: Some(0o100755),
+                    ..
+                }
+            ),
+            "expected masked mode 0o100755, got {logs:?}"
+        );
+    });
+}
+
+/// HEAD revalidation picks up remote mode changes and ignores second-precision
+/// `Last-Modified` jitter within the same second.
+#[test]
+fn remote_mode_change_revalidated_via_head() {
+    let hub = MockHub::new();
+    hub.add_file("f.txt", 10, Some("h1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "f.txt").await.unwrap();
+        assert_eq!(attr.perm, 0o644);
+        let subsec_mtime = crate::hub_api::mtime_with_nanos("2026-02-28T14:52:39.123Z", Some(456_789));
+        vfs.inode_table.write().unwrap().get_mut(attr.ino).unwrap().mtime = subsec_mtime;
+
+        hub.set_head(
+            "f.txt",
+            Some(HeadFileInfo {
+                xet_hash: Some("h1".to_string()),
+                etag: None,
+                size: Some(10),
+                last_modified: Some("Sat, 28 Feb 2026 14:52:39 GMT".to_string()),
+                mode: Some(0o100755),
+            }),
+        );
+
+        let updated = vfs.lookup(ROOT_INODE, "f.txt").await.unwrap();
+        assert_eq!(updated.perm, 0o755);
+        assert_eq!(
+            updated.mtime, subsec_mtime,
+            "same-second Last-Modified must not truncate sub-second mtime"
+        );
+    });
+}
+
+/// The poll diff applies mode-only and mtime-only changes in place without
+/// dropping cached pages (`InvalKind::AttrOnly`).
+#[test]
+fn poll_diff_applies_mode_and_mtime_only_changes() {
+    let hub = MockHub::new();
+    hub.add_file("a.sh", 10, Some("h1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    let invalidations = Arc::new(Mutex::new(Vec::new()));
+    let inv_clone = invalidations.clone();
+    vfs.set_invalidator(Box::new(move |ino, kind| {
+        inv_clone.lock().unwrap().push((ino, kind));
+    }));
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "a.sh").await.unwrap();
+        assert_eq!(attr.perm, 0o644);
+
+        let new_mtime = crate::hub_api::mtime_with_nanos("2026-05-01T00:00:02.500Z", Some(123_456));
+        let remote = vec![crate::hub_api::TreeEntry {
+            path: "a.sh".to_string(),
+            entry_type: "file".to_string(),
+            size: Some(10),
+            xet_hash: Some("h1".to_string()),
+            oid: None,
+            mtime: Some("2026-05-01T00:00:02.500Z".to_string()),
+            mtime_nanos: Some(123_456),
+            mode: Some(0o100755),
+        }];
+        let polled = std::collections::HashSet::from(["".to_string()]);
+        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+
+        let after = vfs.getattr(attr.ino).unwrap();
+        assert_eq!(after.perm, 0o755);
+        assert_eq!(after.mtime, new_mtime);
+        assert_eq!(*invalidations.lock().unwrap(), vec![(attr.ino, InvalKind::AttrOnly)]);
+    });
+}
+
+/// Live-follow `mode` and `mtime`: absent keeps on `Update`, clears on `Add`,
+/// a value sets (with nanos), explicit `null` clears; metadata-only updates
+/// invalidate attributes only and keep staging current.
+#[test]
+fn follow_applies_mode_and_mtime_changes() {
+    let hub = MockHub::new();
+    hub.add_file("f.sh", 10, Some("h1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    let invalidations = Arc::new(Mutex::new(Vec::new()));
+    let inv_clone = invalidations.clone();
+    vfs.set_invalidator(Box::new(move |ino, kind| {
+        inv_clone.lock().unwrap().push((ino, kind));
+    }));
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "f.sh").await.unwrap();
+        assert_eq!(attr.perm, 0o644);
+        vfs.inode_table
+            .write()
+            .unwrap()
+            .get_mut(attr.ino)
+            .unwrap()
+            .staging_is_current = true;
+
+        // Metadata-only update: AttrOnly invalidation, staging stays current.
+        let mut set = follow_change("f.sh", FollowOp::Update);
+        set.mode = Some(Some(0o100755));
+        set.mtime = Some(Some("2026-05-01T00:00:02.500Z".to_string()));
+        set.mtime_nanos = Some(789);
+        VirtualFs::apply_follow_changes(&[set], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+
+        let after_set = vfs.getattr(attr.ino).unwrap();
+        assert_eq!(after_set.perm, 0o755);
+        assert_eq!(
+            after_set.mtime,
+            crate::hub_api::mtime_with_nanos("2026-05-01T00:00:02.500Z", Some(789))
+        );
+        assert_eq!(*invalidations.lock().unwrap(), vec![(attr.ino, InvalKind::AttrOnly)]);
+        assert!(
+            vfs.inode_table
+                .read()
+                .unwrap()
+                .get(attr.ino)
+                .unwrap()
+                .staging_is_current,
+            "metadata-only update must keep staging cache current"
+        );
+
+        // Absent mode and mtime on Update keep both; content change drops pages & staging.
+        invalidations.lock().unwrap().clear();
+        let mut keep = follow_change("f.sh", FollowOp::Update);
+        keep.size = Some(12);
+        VirtualFs::apply_follow_changes(&[keep], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+        assert_eq!(vfs.getattr(attr.ino).unwrap().mtime, after_set.mtime);
+        assert_eq!(*invalidations.lock().unwrap(), vec![(attr.ino, InvalKind::Pages)]);
+        assert!(
+            !vfs.inode_table
+                .read()
+                .unwrap()
+                .get(attr.ino)
+                .unwrap()
+                .staging_is_current
+        );
+
+        // `Add` with absent mode replaces the entry's full state and clears stored mode.
+        let mut add = follow_change("f.sh", FollowOp::Add);
+        add.xet_hash = Some("h2".to_string());
+        add.size = Some(12);
+        VirtualFs::apply_follow_changes(&[add], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o644);
+
+        // Re-set mode, then explicit null clears stored mode back to default.
+        let mut reset = follow_change("f.sh", FollowOp::Update);
+        reset.mode = Some(Some(0o100755));
+        VirtualFs::apply_follow_changes(&[reset], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+
+        let mut clear = follow_change("f.sh", FollowOp::Update);
+        clear.mode = Some(None);
+        VirtualFs::apply_follow_changes(&[clear], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o644);
+    });
+}
+
+/// Creating and writing a file commits its creation mode and write mtime in
+/// both simple and advanced write modes.
+#[test]
+fn create_commits_mode_and_mtime() {
+    for advanced in [false, true] {
+        let hub = MockHub::new();
+        let xet = MockXet::new();
+        let (rt, vfs) = if advanced {
+            vfs_advanced(&hub, &xet)
+        } else {
+            vfs_simple(&hub, &xet)
+        };
+
+        let (ino, written_mtime) = rt.block_on(async {
+            let (attr, fh) = vfs.create(ROOT_INODE, "run.sh", 0o750, 1000, 1000, None).await.unwrap();
+            write_blocking(&vfs, attr.ino, fh, 0, b"#!/bin/sh\n").await.unwrap();
+            let written_mtime = vfs.getattr(attr.ino).unwrap().mtime;
+            vfs.flush(attr.ino, fh, None).await.unwrap();
+            vfs.release(fh).await.unwrap();
+            (attr.ino, written_mtime)
+        });
+        if advanced {
+            vfs.shutdown();
+        }
+
+        let logs = hub.take_batch_log();
+        let BatchOp::AddFile {
+            path,
+            mtime,
+            mtime_nanos,
+            mode,
+            ..
+        } = single_op(&logs)
+        else {
+            panic!("expected AddFile, got {logs:?}");
+        };
+        assert_eq!(path, "run.sh");
+        assert_eq!(*mode, Some(0o100750));
+        assert_eq!(sent_mtime(*mtime, *mtime_nanos), written_mtime);
+        assert_eq!(vfs.getattr(ino).unwrap().mtime, written_mtime);
+    }
+}
+
+/// Re-upload, file rename, and directory rename preserve stored mode and mtime,
+/// while files without a stored mode keep omitting `mode`.
+#[test]
+fn reupload_and_rename_keep_stored_mode_and_mtime() {
+    let hub = MockHub::new();
+    hub.add_file("dir/script.sh", 10, Some("h1"), None);
+    hub.set_mode("dir/script.sh", Some(0o100755));
+    hub.add_file("plain.txt", 10, Some("h2"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let dir = vfs.lookup(ROOT_INODE, "dir").await.unwrap();
+        let script = vfs.lookup(dir.ino, "script.sh").await.unwrap();
+        let stored_mtime = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        vfs.inode_table.write().unwrap().get_mut(script.ino).unwrap().mtime = stored_mtime;
+
+        // Directory rename carries the child's stored mode and nanosecond mtime.
+        vfs.rename(ROOT_INODE, "dir", ROOT_INODE, "moved", false).await.unwrap();
+        let logs = hub.take_batch_log();
+        assert_eq!(logs.len(), 1);
+        assert!(
+            matches!(
+                &logs[0][0],
+                BatchOp::AddFile { path, mtime, mtime_nanos, mode: Some(0o100755), .. }
+                    if path == "moved/script.sh" && sent_mtime(*mtime, *mtime_nanos) == stored_mtime
+            ),
+            "expected preserved mode and mtime on dir rename, got {:?}",
+            logs[0]
+        );
+
+        // Overwriting a file with a stored mode keeps it; plain file omits mode.
+        let fh = vfs.open(script.ino, true, true, None).await.unwrap();
+        write_blocking(&vfs, script.ino, fh, 0, b"new").await.unwrap();
+        vfs.flush(script.ino, fh, None).await.unwrap();
+        vfs.release(fh).await.unwrap();
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::AddFile {
+                    mode: Some(0o100755),
+                    ..
+                }
+            ),
+            "re-upload must keep stored mode, got {logs:?}"
+        );
+
+        let plain = vfs.lookup(ROOT_INODE, "plain.txt").await.unwrap();
+        let fh = vfs.open(plain.ino, true, true, None).await.unwrap();
+        write_blocking(&vfs, plain.ino, fh, 0, b"new").await.unwrap();
+        vfs.flush(plain.ino, fh, None).await.unwrap();
+        vfs.release(fh).await.unwrap();
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(single_op(&logs), BatchOp::AddFile { mode: None, .. }),
+            "file without stored mode must omit mode, got {logs:?}"
+        );
+    });
+}
+
+/// Hard-linking a file preserves the source's stored mode and nanosecond mtime.
+#[test]
+fn link_keeps_source_mtime_and_mode() {
+    let hub = MockHub::new();
+    hub.add_file("src.sh", 10, Some("h1"), None);
+    hub.set_mode("src.sh", Some(0o100750));
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let src = vfs.lookup(ROOT_INODE, "src.sh").await.unwrap();
+        let src_mtime = UNIX_EPOCH + Duration::new(1_700_000_000, 987_654_321);
+        vfs.inode_table.write().unwrap().get_mut(src.ino).unwrap().mtime = src_mtime;
+
+        let alias = vfs.link(src.ino, ROOT_INODE, "alias.sh").await.unwrap();
+        assert_eq!(alias.perm, 0o750);
+        assert_eq!(alias.mtime, src_mtime);
+
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::AddFile { path, mtime, mtime_nanos, mode: Some(0o100750), .. }
+                    if path == "alias.sh" && sent_mtime(*mtime, *mtime_nanos) == src_mtime
+            ),
+            "expected link AddFile with source mode and mtime, got {logs:?}"
+        );
+    });
+}
+
+/// Before full symlink support lands, remote `S_IFLNK` entries preserve their
+/// `S_IFMT` type bits across rename and link rather than being rewritten as `S_IFREG`.
+#[test]
+fn remote_symlink_mode_bits_preserved_on_rename_and_link() {
+    let hub = MockHub::new();
+    hub.add_file("link", 6, Some("h_link"), None);
+    hub.set_mode("link", Some(0o120777));
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let entry = vfs.lookup(ROOT_INODE, "link").await.unwrap();
+
+        vfs.link(entry.ino, ROOT_INODE, "link_copy").await.unwrap();
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::AddFile {
+                    path,
+                    mode: Some(0o120777),
+                    ..
+                } if path == "link_copy"
+            ),
+            "link must preserve S_IFLNK bits, got {logs:?}"
+        );
+
+        vfs.rename(ROOT_INODE, "link", ROOT_INODE, "link_moved", false)
+            .await
+            .unwrap();
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                &logs[0][0],
+                BatchOp::AddFile {
+                    path,
+                    mode: Some(0o120777),
+                    ..
+                } if path == "link_moved"
+            ),
+            "rename must preserve S_IFLNK bits, got {:?}",
+            logs[0]
         );
     });
 }

@@ -140,8 +140,9 @@ pub struct VfsConfig {
     pub gid: u32,
     /// Mode reported for directories listed from the remote (no POSIX metadata upstream).
     pub dir_mode: u16,
-    /// Mode reported for files listed from the remote.
-    pub file_mode: u16,
+    /// Mode reported for files without a stored mode (default 0644). When
+    /// set (`--file-mode` passed), its bits are also added to stored modes.
+    pub file_mode: Option<u16>,
     pub poll_interval_secs: u64,
     /// Maximum concurrent tree-listing requests per poll round.
     /// Must be >= 1.
@@ -230,6 +231,8 @@ pub struct VirtualFs {
     gid: u32,
     dir_mode: u16,
     file_mode: u16,
+    /// Bits of an explicit `--file-mode`, added to every file's own mode.
+    file_mode_floor: u16,
     /// Negative lookup cache: paths known to not exist (TTL-based).
     negative_cache: Arc<RwLock<HashMap<String, Instant>>>,
     /// Per-directory loading locks: serializes concurrent ensure_children_loaded() calls
@@ -397,7 +400,8 @@ impl VirtualFs {
             uid: config.uid,
             gid: config.gid,
             dir_mode: config.dir_mode,
-            file_mode: config.file_mode,
+            file_mode: config.file_mode.unwrap_or(0o644),
+            file_mode_floor: config.file_mode.unwrap_or(0),
             negative_cache,
             dir_loading_locks: Mutex::new(HashMap::new()),
             pending_commits: Mutex::new(HashMap::new()),
@@ -509,6 +513,9 @@ impl VirtualFs {
                 e.size = entry.size;
                 e.mtime = entry.mtime;
                 e.mode = entry.mode;
+                if kind == InodeKind::File {
+                    e.mark_mode_stored();
+                }
                 e.xet_hash = None;
                 if !e.is_dirty() {
                     e.set_dirty();
@@ -786,17 +793,16 @@ impl VirtualFs {
     // ── Helpers ─────────────────────────────────────────────────────────
 
     fn make_vfs_attr(&self, entry: &InodeEntry) -> VirtualFsAttr {
-        let perm = if self.read_only {
-            match entry.kind {
-                InodeKind::File => 0o444,
-                InodeKind::Directory => 0o555,
-                InodeKind::Symlink => 0o777,
-            }
-        } else {
-            match entry.kind {
-                InodeKind::Symlink => 0o777,
-                _ => entry.mode,
-            }
+        // A file's own (stored) mode wins over the `--file-mode` default, plus
+        // the bits of an explicit `--file-mode`; read-only mounts still strip
+        // the write bits.
+        let perm = match (entry.kind, entry.stored_perm()) {
+            (InodeKind::Symlink, _) => 0o777,
+            (InodeKind::File, Some(perm)) if self.read_only => perm & !0o222,
+            (InodeKind::File, None) if self.read_only => 0o444,
+            (InodeKind::File, perm) => perm.unwrap_or(self.file_mode) | self.file_mode_floor,
+            (InodeKind::Directory, _) if self.read_only => 0o555,
+            _ => entry.mode,
         };
 
         VirtualFsAttr {
@@ -895,7 +901,8 @@ impl VirtualFs {
                         remote_hash.map(|s| s.to_string()),
                         remote_etag.map(|s| s.to_string()),
                         remote_size,
-                        remote_mtime,
+                        Some(remote_mtime),
+                        head_info.mode,
                     );
                     let kind = if inodes.has_open_handles(ino) {
                         InvalKind::AttrOnly
@@ -903,13 +910,31 @@ impl VirtualFs {
                         InvalKind::Pages
                     };
                     to_invalidate.push((ino, kind));
-                } else {
+                } else if let Some(entry) = inodes.get_mut(ino) {
                     // Update stored etag even when content didn't change,
                     // so future revalidations have the latest value.
-                    if let Some(entry) = inodes.get_mut(ino)
-                        && remote_etag.is_some()
-                    {
+                    if remote_etag.is_some() {
                         entry.etag = remote_etag.map(|s| s.to_string());
+                    }
+                    // Metadata-only change (e.g. a remote chmod or touch).
+                    // `Last-Modified` has second precision: a local mtime in
+                    // the same second is kept as is.
+                    let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).ok();
+                    let remote_mtime = head_info
+                        .last_modified
+                        .as_deref()
+                        .map(crate::hub_api::mtime_from_http_date)
+                        .filter(|&mtime| secs(mtime) != secs(entry.mtime));
+                    let remote_mode = inode::normalize_stored_mode(head_info.mode);
+                    let mode_changed = entry.stored_mode() != remote_mode;
+                    if (mode_changed || remote_mtime.is_some()) && !entry.is_dirty() {
+                        if mode_changed {
+                            entry.set_stored_mode(head_info.mode);
+                        }
+                        if let Some(mtime) = remote_mtime {
+                            entry.mtime = mtime;
+                        }
+                        to_invalidate.push((ino, InvalKind::AttrOnly));
                     }
                 }
                 // Stamp revalidation time regardless of whether content changed
@@ -1038,11 +1063,8 @@ impl VirtualFs {
                     InodeKind::File
                 };
                 let size = entry.size.unwrap_or(0);
-                let mtime = entry
-                    .mtime
-                    .as_deref()
-                    .map(crate::hub_api::mtime_from_str)
-                    .unwrap_or_else(|| self.hub_client.default_mtime());
+                let stored_mtime = entry.stored_mtime();
+                let mtime = stored_mtime.unwrap_or_else(|| self.hub_client.default_mtime());
                 let default_mode = if kind == InodeKind::Directory {
                     self.dir_mode
                 } else {
@@ -1063,10 +1085,17 @@ impl VirtualFs {
                 );
                 let rel_name = rel_path.to_string();
                 seen_names.insert(rel_name);
-                if let Some(oid) = entry.oid
-                    && let Some(e) = inodes.get_mut(ino)
-                {
-                    e.etag = Some(oid);
+                let held = inodes.get(ino).is_some_and(|e| inodes.is_held_locally(e));
+                if let Some(e) = inodes.get_mut(ino) {
+                    if let Some(oid) = entry.oid {
+                        e.etag = Some(oid);
+                    }
+                    if e.kind == InodeKind::File && !held {
+                        e.set_stored_mode(entry.mode);
+                        if let Some(mtime) = stored_mtime {
+                            e.mtime = mtime;
+                        }
+                    }
                 }
             }
         }
@@ -1761,10 +1790,9 @@ impl VirtualFs {
             self.uid,
             self.gid,
         );
-        if let Some(etag) = head.etag
-            && let Some(entry) = inodes.get_mut(ino)
-        {
-            entry.etag = Some(etag);
+        if let Some(entry) = inodes.get_mut(ino) {
+            entry.etag = head.etag;
+            entry.set_stored_mode(head.mode);
         }
         match inodes.get(ino) {
             Some(entry) => Ok(self.make_vfs_attr(entry)),
@@ -2159,6 +2187,7 @@ impl VirtualFs {
             if let Some(entry) = inodes.get_mut(ino) {
                 entry.set_dirty();
                 entry.size = 0;
+                entry.mtime = SystemTime::now();
                 entry.xet_hash = None;
                 channel
                     .dirty_generation_at_open
@@ -2400,6 +2429,7 @@ impl VirtualFs {
                             }
                             entry.size = new_end;
                         }
+                        entry.mtime = SystemTime::now();
                         entry.set_dirty();
                     }
                     inodes.touch(handle_ino);
@@ -2464,6 +2494,7 @@ impl VirtualFs {
                 let mut inodes = self.inode_table.write().expect("inodes poisoned");
                 if let Some(entry) = inodes.get_mut(handle_ino) {
                     entry.size = new_size;
+                    entry.mtime = SystemTime::now();
                 }
 
                 Ok(len as u32)
@@ -2797,23 +2828,23 @@ impl VirtualFs {
         };
 
         // Commit to Hub
-        let (full_path, pending_deletes) = {
+        let (full_path, pending_deletes, mtime, mode) = {
             let inodes = self.inode_table.read().expect("inodes poisoned");
             let entry = inodes.get(ino).ok_or(libc::ENOENT)?;
-            (entry.full_path.to_string(), entry.pending_deletes.clone())
+            (
+                entry.full_path.to_string(),
+                entry.pending_deletes.clone(),
+                entry.mtime,
+                entry.stored_mode(),
+            )
         };
 
-        let mtime_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        let mut ops: Vec<BatchOp> = vec![BatchOp::AddFile {
-            path: full_path.clone(),
-            xet_hash: file_info.hash().to_string(),
-            mtime: mtime_ms,
-            content_type: None,
-        }];
+        let mut ops: Vec<BatchOp> = vec![BatchOp::add_file(
+            full_path.clone(),
+            file_info.hash().to_string(),
+            mtime,
+            mode,
+        )];
         for old_path in &pending_deletes {
             ops.push(BatchOp::DeleteFile { path: old_path.clone() });
         }
@@ -2898,6 +2929,8 @@ impl VirtualFs {
                 caller_gid,
             );
             let dirty_gen = if let Some(entry) = inodes.get_mut(ino) {
+                // The create mode is the file's own: persisted on upload.
+                entry.mark_mode_stored();
                 entry.set_dirty();
                 entry.dirty_generation
             } else {
@@ -3073,7 +3106,9 @@ impl VirtualFs {
             path: source.full_path.clone(),
             xet_hash: hash,
             size: source.size,
+            mtime: source.mtime,
             mode: source.mode,
+            stored_mode: source.stored_mode(),
             uid: source.uid,
             gid: source.gid,
         }))
@@ -3242,13 +3277,12 @@ impl VirtualFs {
 
         // Phase 2: commit the alias to the Hub.
         let now = SystemTime::now();
-        let mtime_ms = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        let ops = [BatchOp::AddFile {
-            path: new_full_path.clone(),
-            xet_hash: source.xet_hash.clone(),
-            mtime: mtime_ms,
-            content_type: None,
-        }];
+        let ops = [BatchOp::add_file(
+            new_full_path.clone(),
+            source.xet_hash.clone(),
+            source.mtime,
+            source.stored_mode,
+        )];
         if let Err(e) = self.hub_client.batch_operations(&ops).await {
             error!(
                 "link: failed to commit {} as alias of {}: {}",
@@ -3285,12 +3319,15 @@ impl VirtualFs {
             new_full_path,
             InodeKind::File,
             source.size,
-            now,
+            source.mtime,
             Some(source.xet_hash),
             source.mode,
             source.uid,
             source.gid,
         );
+        if let Some(entry) = inodes.get_mut(new_ino) {
+            entry.set_stored_mode(source.stored_mode);
+        }
         inodes.touch_parent(newparent, now);
         inodes.touch(new_ino);
 
@@ -3625,7 +3662,7 @@ impl VirtualFs {
         }
 
         // Pre-load lazy directories before the sync validate phase:
-        // - Source subtree: so descendant_files is complete for remote rename ops
+        // - Source subtree: so remote_files is complete for remote rename ops
         // - Destination dir (if exists): so children.is_empty() check is accurate
         let (src_dir, dst_dir) = {
             let inodes = self.inode_table.read().expect("inodes poisoned");
@@ -3794,8 +3831,9 @@ impl VirtualFs {
             }
         }
 
-        // For directories, collect all descendant clean files for remote rename
-        let descendant_files = if src.kind == InodeKind::Directory {
+        // Clean committed files to re-add under the new path: the source
+        // itself, or for directories all its descendant files.
+        let remote_files = if src.kind == InodeKind::Directory {
             let mut files = Vec::new();
             let mut stack = vec![src.inode];
             debug!(
@@ -3816,14 +3854,9 @@ impl VirtualFs {
                                 child.xet_hash.as_deref()
                             );
                             match child.kind {
-                                InodeKind::File if !child.is_dirty() && child.xet_hash.is_some() => {
-                                    files.push((
-                                        child.full_path.to_string(),
-                                        child.xet_hash.clone().expect("checked is_some above"),
-                                    ));
-                                }
                                 InodeKind::Directory => stack.push(child_ref.ino),
-                                _ => {}
+                                InodeKind::File => files.extend(RemoteFile::of(child)),
+                                InodeKind::Symlink => {}
                             }
                         }
                     }
@@ -3831,7 +3864,7 @@ impl VirtualFs {
             }
             files
         } else {
-            Vec::new()
+            RemoteFile::of(src).into_iter().collect()
         };
 
         let info = RenameInfo {
@@ -3841,7 +3874,7 @@ impl VirtualFs {
             xet_hash: src.xet_hash.clone(),
             is_dirty: src.is_dirty(),
             new_full_path,
-            descendant_files,
+            remote_files,
         };
         inodes.add_rename(info.old_path.clone(), info.new_full_path.clone());
         Ok(info)
@@ -3851,48 +3884,27 @@ impl VirtualFs {
     /// Returns true if remote operations were actually sent, false if skipped
     /// (e.g. dirty file with no remote presence).
     async fn rename_remote(&self, info: &RenameInfo) -> VirtualFsResult<bool> {
-        let mtime_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        let ops: Vec<BatchOp> = if info.kind == InodeKind::File
-            && !info.is_dirty
-            && let Some(ref hash) = info.xet_hash
-        {
-            vec![
-                BatchOp::AddFile {
-                    path: info.new_full_path.clone(),
-                    xet_hash: hash.clone(),
-                    mtime: mtime_ms,
-                    content_type: None,
-                },
-                BatchOp::DeleteFile {
-                    path: info.old_path.clone(),
-                },
-            ]
-        } else if info.kind == InodeKind::Directory && !info.descendant_files.is_empty() {
-            // Hub batch API requires all adds before all deletes
-            let mut ops = Vec::with_capacity(info.descendant_files.len() * 2);
-            let mut deletes = Vec::with_capacity(info.descendant_files.len());
-            for (child_old_path, child_hash) in &info.descendant_files {
-                let suffix = child_old_path.strip_prefix(&info.old_path).unwrap_or(child_old_path);
-                let child_new_path = format!("{}{}", info.new_full_path, suffix);
-                ops.push(BatchOp::AddFile {
-                    path: child_new_path,
-                    xet_hash: child_hash.clone(),
-                    mtime: mtime_ms,
-                    content_type: None,
-                });
-                deletes.push(BatchOp::DeleteFile {
-                    path: child_old_path.clone(),
-                });
-            }
-            ops.append(&mut deletes);
-            ops
-        } else {
+        if info.remote_files.is_empty() {
             return Ok(false);
-        };
+        }
+        // Hub batch API requires all adds before all deletes. Re-adding keeps
+        // mtime and mode: addFile clears whatever it omits.
+        let mut ops = Vec::with_capacity(info.remote_files.len() * 2);
+        let mut deletes = Vec::with_capacity(info.remote_files.len());
+        for file in &info.remote_files {
+            let suffix = file.path.strip_prefix(&info.old_path).unwrap_or(&file.path);
+            let new_path = format!("{}{}", info.new_full_path, suffix);
+            ops.push(BatchOp::add_file(
+                new_path,
+                file.xet_hash.clone(),
+                file.mtime,
+                file.mode,
+            ));
+            deletes.push(BatchOp::DeleteFile {
+                path: file.path.clone(),
+            });
+        }
+        ops.append(&mut deletes);
 
         debug!(
             "rename_remote: {} -> {} ops={}",
@@ -4181,6 +4193,9 @@ impl VirtualFs {
             if let Some(entry) = inodes.get_mut(ino) {
                 if let Some(m) = mode {
                     entry.mode = m;
+                    if entry.kind == InodeKind::File {
+                        entry.mark_mode_stored();
+                    }
                 }
                 if let Some(u) = uid {
                     entry.uid = u;
@@ -4256,9 +4271,31 @@ struct RenameInfo {
     xet_hash: Option<String>,
     is_dirty: bool,
     new_full_path: String,
-    /// Descendant clean files to rename on the remote (dir renames only):
-    /// old path and xet hash.
-    descendant_files: Vec<(String, String)>,
+    /// Clean files to rename on the remote: the source itself, or its
+    /// descendants for a directory.
+    remote_files: Vec<RemoteFile>,
+}
+
+/// A clean, committed file as stored on the Hub.
+struct RemoteFile {
+    path: String,
+    xet_hash: String,
+    mtime: SystemTime,
+    mode: Option<u32>,
+}
+
+impl RemoteFile {
+    fn of(entry: &InodeEntry) -> Option<Self> {
+        if entry.kind != InodeKind::File || entry.is_dirty() {
+            return None;
+        }
+        Some(Self {
+            path: entry.full_path.to_string(),
+            xet_hash: entry.xet_hash.clone()?,
+            mtime: entry.mtime,
+            mode: entry.stored_mode(),
+        })
+    }
 }
 
 /// Unregisters the rename `rename_validate` registered (`InodeTable::renames`)
@@ -4354,7 +4391,9 @@ struct LinkSource {
     path: Arc<str>,
     xet_hash: String,
     size: u64,
+    mtime: SystemTime,
     mode: u16,
+    stored_mode: Option<u32>,
     uid: u32,
     gid: u32,
 }
