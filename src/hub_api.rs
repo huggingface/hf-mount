@@ -195,16 +195,50 @@ impl std::fmt::Display for SourceKind {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum BatchOp {
+    /// Sets the file's whole state: `mtime` and `mode` are cleared on the Hub
+    /// when omitted.
     #[serde(rename_all = "camelCase")]
     AddFile {
         path: String,
         xet_hash: String,
+        /// Milliseconds since the epoch.
         mtime: u64,
+        /// Sub-millisecond part of `mtime` (0-999999).
+        mtime_nanos: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         content_type: Option<String>,
+        /// POSIX `st_mode` (permission bits plus file type).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
     },
     #[serde(rename_all = "camelCase")]
     DeleteFile { path: String },
+}
+
+/// Split a timestamp into the batch API's `(mtime ms, mtimeNanos)` pair.
+fn batch_mtime(t: SystemTime) -> (u64, u32) {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    (d.as_millis() as u64, d.subsec_nanos() % 1_000_000)
+}
+
+impl BatchOp {
+    pub fn add_file(path: String, xet_hash: String, mtime: SystemTime, mode: Option<u32>) -> Self {
+        let (mtime, mtime_nanos) = batch_mtime(mtime);
+        Self::AddFile {
+            path,
+            xet_hash,
+            mtime,
+            mtime_nanos,
+            content_type: None,
+            mode,
+        }
+    }
+
+    fn path_mut(&mut self) -> &mut String {
+        match self {
+            Self::AddFile { path, .. } | Self::DeleteFile { path } => path,
+        }
+    }
 }
 
 /// Unified tree entry exposed to the rest of the codebase.
@@ -220,6 +254,19 @@ pub struct TreeEntry {
     #[serde(default)]
     pub oid: Option<String>,
     pub mtime: Option<String>,
+    /// Sub-millisecond remainder of `mtime` (buckets only).
+    #[serde(default)]
+    pub mtime_nanos: Option<u32>,
+    /// Stored POSIX `st_mode` (buckets only; absent when the file has none).
+    #[serde(default)]
+    pub mode: Option<u32>,
+}
+
+impl TreeEntry {
+    /// Stored mtime, when the entry has one.
+    pub fn stored_mtime(&self) -> Option<SystemTime> {
+        self.mtime.as_deref().map(|m| mtime_with_nanos(m, self.mtime_nanos))
+    }
 }
 
 /// Raw tree entry from the repo `/tree` API (different shape from bucket tree).
@@ -261,6 +308,8 @@ pub struct HeadFileInfo {
     pub etag: Option<String>,
     pub size: Option<u64>,
     pub last_modified: Option<String>,
+    /// Stored POSIX `st_mode` (`X-File-Mode`, buckets only).
+    pub mode: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -912,6 +961,8 @@ impl HubApiClient {
                     xet_hash: raw.xet_hash,
                     oid: raw.oid,
                     mtime: raw.last_commit.and_then(|c| c.date),
+                    mtime_nanos: None,
+                    mode: None,
                 });
             }
 
@@ -987,12 +1038,17 @@ impl HubApiClient {
             .get("last-modified")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
+        let mode = headers
+            .get("x-file-mode")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u32>().ok());
 
         Ok(Some(HeadFileInfo {
             xet_hash,
             etag,
             size,
             last_modified,
+            mode,
         }))
     }
 
@@ -1053,22 +1109,9 @@ impl HubApiClient {
             if self.path_prefix.is_empty() {
                 body.push_str(&serde_json::to_string(op)?);
             } else {
-                let prefixed = match op {
-                    BatchOp::AddFile {
-                        path,
-                        xet_hash,
-                        mtime,
-                        content_type,
-                    } => BatchOp::AddFile {
-                        path: self.prefixed_path(path),
-                        xet_hash: xet_hash.clone(),
-                        mtime: *mtime,
-                        content_type: content_type.clone(),
-                    },
-                    BatchOp::DeleteFile { path } => BatchOp::DeleteFile {
-                        path: self.prefixed_path(path),
-                    },
-                };
+                let mut prefixed = op.clone();
+                let path = prefixed.path_mut();
+                *path = self.prefixed_path(path);
                 body.push_str(&serde_json::to_string(&prefixed)?);
             }
             body.push('\n');
@@ -1180,9 +1223,17 @@ impl HubApiClient {
 pub fn mtime_from_str(s: &str) -> SystemTime {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
-        .and_then(|dt| u64::try_from(dt.timestamp()).ok())
-        .map(|secs| UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        .and_then(|dt| {
+            let secs = u64::try_from(dt.timestamp()).ok()?;
+            Some(UNIX_EPOCH + std::time::Duration::new(secs, dt.timestamp_subsec_nanos()))
+        })
         .unwrap_or(UNIX_EPOCH)
+}
+
+/// A bucket file's stored mtime: the ISO8601 `mtime` (millisecond precision)
+/// plus its `mtimeNanos` sub-millisecond remainder.
+pub fn mtime_with_nanos(mtime: &str, nanos: Option<u32>) -> SystemTime {
+    mtime_from_str(mtime) + std::time::Duration::from_nanos(nanos.unwrap_or(0).into())
 }
 
 /// Parse HTTP-date format (e.g. "Sat, 28 Feb 2026 14:52:39 GMT") from Last-Modified header.
@@ -1301,7 +1352,9 @@ mod tests {
             path: "data/file.bin".to_string(),
             xet_hash: "abc123def456".to_string(),
             mtime: 1700000000000,
+            mtime_nanos: 0,
             content_type: Some("application/octet-stream".to_string()),
+            mode: None,
         };
 
         let json = serde_json::to_string(&op).unwrap();
@@ -1338,7 +1391,9 @@ mod tests {
             path: "readme.txt".to_string(),
             xet_hash: "hash999".to_string(),
             mtime: 1234567890000,
+            mtime_nanos: 0,
             content_type: None,
+            mode: None,
         };
 
         let json = serde_json::to_string(&op).unwrap();
@@ -1355,6 +1410,30 @@ mod tests {
         assert_eq!(parsed["path"], "readme.txt");
         assert_eq!(parsed["xetHash"], "hash999");
         assert_eq!(parsed["mtime"], 1234567890000u64);
+    }
+
+    #[test]
+    fn test_batch_op_add_file_mode_and_nanos() {
+        let mtime = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        let op = BatchOp::add_file("bin/run".to_string(), "h".to_string(), mtime, Some(0o100755));
+        let parsed: serde_json::Value = serde_json::to_value(&op).unwrap();
+        assert_eq!(parsed["mtime"], 1_700_000_000_123u64);
+        assert_eq!(parsed["mtimeNanos"], 456_789);
+        assert_eq!(parsed["mode"], 0o100755);
+
+        let op = BatchOp::add_file("plain".to_string(), "h".to_string(), mtime, None);
+        let parsed: serde_json::Value = serde_json::to_value(&op).unwrap();
+        assert!(parsed.get("mode").is_none(), "no stored mode -> omitted");
+    }
+
+    #[test]
+    fn test_tree_entry_mode_parsing() {
+        let entries: Vec<TreeEntry> = serde_json::from_str(
+            r#"[{"path":"a","type":"file","size":1,"mode":33261},{"path":"b","type":"file","size":1}]"#,
+        )
+        .unwrap();
+        assert_eq!(entries[0].mode, Some(0o100755));
+        assert_eq!(entries[1].mode, None);
     }
 
     #[test]
@@ -1385,6 +1464,28 @@ mod tests {
         assert!(rfc3339 > UNIX_EPOCH);
         assert!(http_date > UNIX_EPOCH);
         assert_eq!(rfc3339, http_date);
+    }
+
+    #[test]
+    fn test_mtime_keeps_sub_second_precision() {
+        let base = mtime_from_str("2026-02-28T14:52:39Z");
+        assert_eq!(
+            mtime_from_str("2026-02-28T14:52:39.123Z"),
+            base + Duration::from_millis(123)
+        );
+        assert_eq!(
+            mtime_with_nanos("2026-02-28T14:52:39.123Z", Some(456_789)),
+            base + Duration::from_nanos(123_456_789)
+        );
+        let entries: Vec<TreeEntry> = serde_json::from_str(
+            r#"[{"path":"a","type":"file","mtime":"2026-02-28T14:52:39.123Z","mtimeNanos":456789},{"path":"b","type":"file"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            entries[0].stored_mtime(),
+            Some(base + Duration::from_nanos(123_456_789))
+        );
+        assert_eq!(entries[1].stored_mtime(), None);
     }
 
     #[test]

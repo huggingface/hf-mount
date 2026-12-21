@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::follow::{FollowChange, FollowEvent, FollowOp};
 use crate::hub_api::HubOps;
 
-use super::inode::{InodeKind, InodeTable, ROOT_INODE};
+use super::inode::{self, InodeKind, InodeTable, ROOT_INODE};
 use super::{InvalKind, Invalidator};
 
 /// Exponential backoff shared by the remote-change loops: `base * 2^exp`,
@@ -556,13 +556,17 @@ impl super::VirtualFs {
                         // An update carries only the fields that changed;
                         // absent fields keep their current value (an omitted
                         // xetHash means "unchanged or not readable with this
-                        // token", never "cleared").
-                        let mtime = change
-                            .mtime
-                            .as_deref()
-                            .or(change.uploaded_at.as_deref())
-                            .map(crate::hub_api::mtime_from_str);
-                        if inode_table.merge_remote_file(ino, change.xet_hash.clone(), change.size, mtime) {
+                        // token", never "cleared"). A file without a stored
+                        // mtime shows its upload time.
+                        let uploaded_at = || change.uploaded_at.as_deref().map(crate::hub_api::mtime_from_str);
+                        let mtime = match &change.mtime {
+                            Some(Some(mtime)) => Some(crate::hub_api::mtime_with_nanos(mtime, change.mtime_nanos)),
+                            Some(None) => uploaded_at(),
+                            None if change.op == FollowOp::Add => uploaded_at(),
+                            None => None,
+                        };
+                        if inode_table.merge_remote_file(ino, change.xet_hash.clone(), change.size, mtime, change.mode)
+                        {
                             queue_file_invalidation(&inode_table, ino, &mut inos_to_invalidate);
                             applied.push(("update", &change.path));
                         }
@@ -649,14 +653,19 @@ impl super::VirtualFs {
             hash: Option<String>,
             etag: Option<String>,
             size: u64,
-            mtime: SystemTime,
+            mtime: Option<SystemTime>,
+            mode: Option<u32>,
+            /// False for a metadata-only change (e.g. a remote chmod or
+            /// touch): the cached pages stay valid.
+            content_changed: bool,
         }
         let mut updates = Vec::new();
         let mut deletions = Vec::new();
 
-        for (ino, path, local_hash, local_etag, local_size, is_dirty) in &snapshot {
+        for local in &snapshot {
+            let path = &local.path;
             // Skip locally-modified files: local writes take precedence until flushed.
-            if *is_dirty {
+            if local.dirty {
                 continue;
             }
             match remote_map.get(path.as_ref()) {
@@ -665,25 +674,32 @@ impl super::VirtualFs {
                     let remote_oid = remote.oid.as_deref();
                     let remote_size = remote.size.unwrap_or(0);
                     // Detect changes via xet_hash (preferred) or oid (= etag).
-                    let changed = if local_hash.is_some() || remote_hash.is_some() {
-                        remote_hash != local_hash.as_deref()
+                    let changed = if local.xet_hash.is_some() || remote_hash.is_some() {
+                        remote_hash != local.xet_hash.as_deref()
                     } else {
-                        remote_oid != local_etag.as_deref()
+                        remote_oid != local.etag.as_deref()
                     };
 
-                    if changed || remote_size != *local_size {
-                        let mtime = remote
-                            .mtime
-                            .as_deref()
-                            .map(crate::hub_api::mtime_from_str)
-                            .unwrap_or(SystemTime::now());
+                    let content_changed = changed || remote_size != local.size;
+                    let remote_mtime = remote.stored_mtime();
+                    let meta_changed = inode::perm_bits(remote.mode) != local.stored_perm
+                        || remote_mtime.is_some_and(|mtime| mtime != local.mtime);
+
+                    if content_changed || meta_changed {
+                        let mtime = if content_changed {
+                            Some(remote_mtime.unwrap_or_else(SystemTime::now))
+                        } else {
+                            remote_mtime
+                        };
                         updates.push(Update {
-                            ino: *ino,
+                            ino: local.ino,
                             path: path.clone(),
                             hash: remote_hash.map(|s| s.to_string()),
                             etag: remote_oid.map(|s| s.to_string()),
                             size: remote_size,
                             mtime,
+                            mode: remote.mode,
+                            content_changed,
                         });
                         info!("Remote update detected: {}", path);
                     }
@@ -695,7 +711,7 @@ impl super::VirtualFs {
                     let parent_prefix = path.rsplit_once('/').map_or("", |(p, _)| p);
                     if polled_prefixes.contains(parent_prefix) {
                         info!("Remote deletion detected: {}", path);
-                        deletions.push((*ino, path.clone()));
+                        deletions.push((local.ino, path.clone()));
                     }
                 }
             }
@@ -715,8 +731,19 @@ impl super::VirtualFs {
                 if !at_path(&inode_table, update.ino, &update.path) {
                     continue;
                 }
-                inode_table.update_remote_file(update.ino, update.hash, update.etag, update.size, update.mtime);
-                queue_file_invalidation(&inode_table, update.ino, &mut inos_to_invalidate);
+                inode_table.update_remote_file(
+                    update.ino,
+                    update.hash,
+                    update.etag,
+                    update.size,
+                    update.mtime,
+                    update.mode,
+                );
+                if update.content_changed {
+                    queue_file_invalidation(&inode_table, update.ino, &mut inos_to_invalidate);
+                } else {
+                    inos_to_invalidate.push((update.ino, InvalKind::AttrOnly));
+                }
             }
 
             // Re-checked under the write lock by the helper: the inode may

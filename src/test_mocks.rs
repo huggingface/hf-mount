@@ -100,6 +100,8 @@ impl MockHub {
             xet_hash: xet_hash.map(|s| s.to_string()),
             oid: oid.map(|s| s.to_string()),
             mtime: None,
+            mtime_nanos: None,
+            mode: None,
         });
         if let Some(hash) = xet_hash {
             self.head_responses.lock().unwrap().insert(
@@ -109,6 +111,7 @@ impl MockHub {
                     etag: oid.map(|s| s.to_string()),
                     size: Some(size),
                     last_modified: None,
+                    mode: None,
                 }),
             );
         }
@@ -122,7 +125,19 @@ impl MockHub {
             xet_hash: None,
             oid: None,
             mtime: None,
+            mtime_nanos: None,
+            mode: None,
         });
+    }
+
+    /// Set the stored POSIX mode of a file added with `add_file`.
+    pub fn set_mode(&self, path: &str, mode: Option<u32>) {
+        for entry in self.tree.lock().unwrap().iter_mut().filter(|e| e.path == path) {
+            entry.mode = mode;
+        }
+        if let Some(Some(head)) = self.head_responses.lock().unwrap().get_mut(path) {
+            head.mode = mode;
+        }
     }
 
     pub fn remove_file(&self, path: &str) {
@@ -267,6 +282,8 @@ impl HubOps for MockHub {
                         xet_hash: None,
                         oid: None,
                         mtime: None,
+                        mtime_nanos: None,
+                        mode: None,
                     });
                 }
             } else {
@@ -289,6 +306,7 @@ impl HubOps for MockHub {
                 etag: i.etag.clone(),
                 size: i.size,
                 last_modified: i.last_modified.clone(),
+                mode: i.mode,
             })),
             None => Ok(None),
         }
@@ -767,7 +785,7 @@ pub struct TestOpts {
     pub max_staging_size: u64,
     pub read_fetch_timeout: Duration,
     pub dir_mode: u16,
-    pub file_mode: u16,
+    pub file_mode: Option<u16>,
     pub file_cache: Option<Arc<crate::file_cache::FileCache>>,
 }
 
@@ -784,7 +802,7 @@ impl Default for TestOpts {
             max_staging_size: 0,
             read_fetch_timeout: Duration::from_secs(30),
             dir_mode: 0o755,
-            file_mode: 0o644,
+            file_mode: None,
             file_cache: None,
         }
     }
@@ -911,7 +929,7 @@ pub fn make_overlay_test_vfs_with_root(
             uid: 1000,
             gid: 1000,
             dir_mode: 0o755,
-            file_mode: 0o644,
+            file_mode: None,
             poll_interval_secs: 0,
             poll_listing_concurrency: 4,
             live_follow: false,
