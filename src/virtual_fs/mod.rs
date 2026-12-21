@@ -513,7 +513,9 @@ impl VirtualFs {
                 e.size = entry.size;
                 e.mtime = entry.mtime;
                 e.mode = entry.mode;
-                e.mode_stored = true;
+                if kind == InodeKind::File {
+                    e.mark_mode_stored();
+                }
                 e.xet_hash = None;
                 if !e.is_dirty() {
                     e.set_dirty();
@@ -923,8 +925,8 @@ impl VirtualFs {
                         .as_deref()
                         .map(crate::hub_api::mtime_from_http_date)
                         .filter(|&mtime| secs(mtime) != secs(entry.mtime));
-                    let remote_perm = inode::perm_bits(head_info.mode);
-                    let mode_changed = inode::perm_bits(entry.stored_mode()) != remote_perm;
+                    let remote_mode = inode::normalize_stored_mode(head_info.mode);
+                    let mode_changed = entry.stored_mode() != remote_mode;
                     if (mode_changed || remote_mtime.is_some()) && !entry.is_dirty() {
                         if mode_changed {
                             entry.set_stored_mode(head_info.mode);
@@ -2928,7 +2930,7 @@ impl VirtualFs {
             );
             let dirty_gen = if let Some(entry) = inodes.get_mut(ino) {
                 // The create mode is the file's own: persisted on upload.
-                entry.mode_stored = true;
+                entry.mark_mode_stored();
                 entry.set_dirty();
                 entry.dirty_generation
             } else {
@@ -4191,7 +4193,9 @@ impl VirtualFs {
             if let Some(entry) = inodes.get_mut(ino) {
                 if let Some(m) = mode {
                     entry.mode = m;
-                    entry.mode_stored = true;
+                    if entry.kind == InodeKind::File {
+                        entry.mark_mode_stored();
+                    }
                 }
                 if let Some(u) = uid {
                     entry.uid = u;

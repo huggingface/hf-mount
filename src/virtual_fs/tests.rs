@@ -7765,8 +7765,9 @@ fn poll_diff_applies_mode_and_mtime_only_changes() {
     });
 }
 
-/// Live-follow `mode` and `mtime`: absent keeps, a value sets (with nanos),
-/// explicit `null` clears.
+/// Live-follow `mode` and `mtime`: absent keeps on `Update`, clears on `Add`,
+/// a value sets (with nanos), explicit `null` clears; metadata-only updates
+/// invalidate attributes only and keep staging current.
 #[test]
 fn follow_applies_mode_and_mtime_changes() {
     let hub = MockHub::new();
@@ -7774,10 +7775,23 @@ fn follow_applies_mode_and_mtime_changes() {
     let xet = MockXet::new();
     let (rt, vfs) = vfs_simple(&hub, &xet);
 
+    let invalidations = Arc::new(Mutex::new(Vec::new()));
+    let inv_clone = invalidations.clone();
+    vfs.set_invalidator(Box::new(move |ino, kind| {
+        inv_clone.lock().unwrap().push((ino, kind));
+    }));
+
     rt.block_on(async {
         let attr = vfs.lookup(ROOT_INODE, "f.sh").await.unwrap();
         assert_eq!(attr.perm, 0o644);
+        vfs.inode_table
+            .write()
+            .unwrap()
+            .get_mut(attr.ino)
+            .unwrap()
+            .staging_is_current = true;
 
+        // Metadata-only update: AttrOnly invalidation, staging stays current.
         let mut set = follow_change("f.sh", FollowOp::Update);
         set.mode = Some(Some(0o100755));
         set.mtime = Some(Some("2026-05-01T00:00:02.500Z".to_string()));
@@ -7790,15 +7804,47 @@ fn follow_applies_mode_and_mtime_changes() {
             after_set.mtime,
             crate::hub_api::mtime_with_nanos("2026-05-01T00:00:02.500Z", Some(789))
         );
+        assert_eq!(*invalidations.lock().unwrap(), vec![(attr.ino, InvalKind::AttrOnly)]);
+        assert!(
+            vfs.inode_table
+                .read()
+                .unwrap()
+                .get(attr.ino)
+                .unwrap()
+                .staging_is_current,
+            "metadata-only update must keep staging cache current"
+        );
 
-        // Absent mode and mtime keep both.
+        // Absent mode and mtime on Update keep both; content change drops pages & staging.
+        invalidations.lock().unwrap().clear();
         let mut keep = follow_change("f.sh", FollowOp::Update);
         keep.size = Some(12);
         VirtualFs::apply_follow_changes(&[keep], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
         assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
         assert_eq!(vfs.getattr(attr.ino).unwrap().mtime, after_set.mtime);
+        assert_eq!(*invalidations.lock().unwrap(), vec![(attr.ino, InvalKind::Pages)]);
+        assert!(
+            !vfs.inode_table
+                .read()
+                .unwrap()
+                .get(attr.ino)
+                .unwrap()
+                .staging_is_current
+        );
 
-        // Explicit null clears stored mode back to default.
+        // `Add` with absent mode replaces the entry's full state and clears stored mode.
+        let mut add = follow_change("f.sh", FollowOp::Add);
+        add.xet_hash = Some("h2".to_string());
+        add.size = Some(12);
+        VirtualFs::apply_follow_changes(&[add], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o644);
+
+        // Re-set mode, then explicit null clears stored mode back to default.
+        let mut reset = follow_change("f.sh", FollowOp::Update);
+        reset.mode = Some(Some(0o100755));
+        VirtualFs::apply_follow_changes(&[reset], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+
         let mut clear = follow_change("f.sh", FollowOp::Update);
         clear.mode = Some(None);
         VirtualFs::apply_follow_changes(&[clear], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
@@ -7936,6 +7982,52 @@ fn link_keeps_source_mtime_and_mode() {
                     if path == "alias.sh" && sent_mtime(*mtime, *mtime_nanos) == src_mtime
             ),
             "expected link AddFile with source mode and mtime, got {logs:?}"
+        );
+    });
+}
+
+/// Before full symlink support lands, remote `S_IFLNK` entries preserve their
+/// `S_IFMT` type bits across rename and link rather than being rewritten as `S_IFREG`.
+#[test]
+fn remote_symlink_mode_bits_preserved_on_rename_and_link() {
+    let hub = MockHub::new();
+    hub.add_file("link", 6, Some("h_link"), None);
+    hub.set_mode("link", Some(0o120777));
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let entry = vfs.lookup(ROOT_INODE, "link").await.unwrap();
+
+        vfs.link(entry.ino, ROOT_INODE, "link_copy").await.unwrap();
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::AddFile {
+                    path,
+                    mode: Some(0o120777),
+                    ..
+                } if path == "link_copy"
+            ),
+            "link must preserve S_IFLNK bits, got {logs:?}"
+        );
+
+        vfs.rename(ROOT_INODE, "link", ROOT_INODE, "link_moved", false)
+            .await
+            .unwrap();
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                &logs[0][0],
+                BatchOp::AddFile {
+                    path,
+                    mode: Some(0o120777),
+                    ..
+                } if path == "link_moved"
+            ),
+            "rename must preserve S_IFLNK bits, got {:?}",
+            logs[0]
         );
     });
 }

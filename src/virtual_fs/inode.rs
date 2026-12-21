@@ -18,16 +18,22 @@ pub fn child_path(parent_path: &str, name: &str) -> String {
     }
 }
 
-/// File-type bits of a POSIX `st_mode`, as stored by the Hub.
+/// File-type mask and regular-file bit of a POSIX `st_mode`, as stored by the Hub.
+pub const S_IFMT: u32 = 0o170000;
 pub const S_IFREG: u32 = 0o100000;
 
 /// Permission bits kept on the Hub. Setuid, setgid and sticky stay local, like
 /// ownership: any bucket writer could otherwise publish a setuid binary.
 const STORED_PERM_MASK: u32 = 0o777;
 
-/// Permission bits of a stored `st_mode`.
-pub fn perm_bits(mode: Option<u32>) -> Option<u16> {
-    mode.map(|m| (m & STORED_PERM_MASK) as u16)
+/// Normalize a stored `st_mode` to what we preserve: file-type bits (defaulting
+/// to `S_IFREG` when omitted) plus permission bits (`0o777`). Special bits
+/// (setuid/setgid/sticky) are stripped.
+pub fn normalize_stored_mode(mode: Option<u32>) -> Option<u32> {
+    mode.map(|m| {
+        let ft = m & S_IFMT;
+        (if ft != 0 { ft } else { S_IFREG }) | (m & STORED_PERM_MASK)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,8 +120,8 @@ pub struct FileSnapshot {
     pub etag: Option<String>,
     pub size: u64,
     pub mtime: SystemTime,
-    /// Stored permission bits, as the Hub keeps them.
-    pub stored_perm: Option<u16>,
+    /// Normalized stored `st_mode`, as the Hub keeps it.
+    pub stored_mode: Option<u32>,
     /// Local writes not flushed yet.
     pub dirty: bool,
 }
@@ -133,10 +139,10 @@ pub struct InodeEntry {
     pub size: u64,
     pub mtime: SystemTime,
     pub mode: u16,
-    /// Files only: `mode` is the file's own (stored on the Hub, or set locally
-    /// by create/chmod and sent with the next upload) instead of the
-    /// mount-wide `--file-mode`.
-    pub mode_stored: bool,
+    /// Files only: non-zero (`S_IFMT` bits, e.g. `S_IFREG` or a remote
+    /// `S_IFLNK` preserved until symlink support lands) when `mode` is the
+    /// file's own stored mode rather than the mount-wide `--file-mode`.
+    pub stored_file_type: u32,
     pub uid: u32,
     pub gid: u32,
     pub atime: SystemTime,
@@ -245,25 +251,40 @@ impl InodeEntry {
     }
 
     /// Apply a stored remote `st_mode` (`None`: the file has none and falls
-    /// back to `--file-mode`).
+    /// back to `--file-mode`). Preserves remote `S_IFMT` bits (such as
+    /// `S_IFLNK` written by another client) so renames/links don't overwrite
+    /// them with `S_IFREG`.
     pub fn set_stored_mode(&mut self, mode: Option<u32>) {
-        self.mode_stored = mode.is_some();
-        if let Some(perm) = perm_bits(mode) {
-            self.mode = perm;
+        match normalize_stored_mode(mode) {
+            Some(m) => {
+                self.stored_file_type = m & S_IFMT;
+                self.mode = (m & STORED_PERM_MASK) as u16;
+            }
+            None => self.stored_file_type = 0,
+        }
+    }
+
+    /// Mark `self.mode` as the file's own mode (defaulting file-type bits to
+    /// `S_IFREG` if none were stored yet).
+    pub fn mark_mode_stored(&mut self) {
+        if self.stored_file_type == 0 {
+            self.stored_file_type = S_IFREG;
         }
     }
 
     /// Permission bits stored for this entry, if any.
     pub fn stored_perm(&self) -> Option<u16> {
-        self.mode_stored.then_some(self.mode)
+        (self.stored_file_type != 0).then_some(self.mode)
     }
 
     /// Full `st_mode` to keep on the Hub, sent with every upload of this
     /// entry (omitting it clears the stored mode).
     pub fn stored_mode(&self) -> Option<u32> {
         match self.kind {
-            InodeKind::File => self.stored_perm().map(|p| S_IFREG | (p as u32 & STORED_PERM_MASK)),
-            InodeKind::Directory | InodeKind::Symlink => None,
+            InodeKind::File if self.stored_file_type != 0 => {
+                Some(self.stored_file_type | (self.mode as u32 & STORED_PERM_MASK))
+            }
+            _ => None,
         }
     }
 
@@ -388,7 +409,7 @@ impl InodeTable {
             size: 0,
             mtime: UNIX_EPOCH,
             mode: 0o755,
-            mode_stored: false,
+            stored_file_type: 0,
             uid: 0,
             gid: 0,
             atime: UNIX_EPOCH,
@@ -730,7 +751,7 @@ impl InodeTable {
             size,
             mtime,
             mode,
-            mode_stored: false,
+            stored_file_type: 0,
             uid,
             gid,
             atime: mtime,
@@ -804,7 +825,7 @@ impl InodeTable {
                 etag: e.etag.clone(),
                 size: e.size,
                 mtime: e.mtime,
-                stored_perm: perm_bits(e.stored_mode()),
+                stored_mode: e.stored_mode(),
                 dirty: e.is_dirty(),
             })
             .collect()
@@ -977,7 +998,8 @@ impl InodeTable {
     /// Merge a partial remote metadata update into a materialized file:
     /// `None` fields keep their current value (`mode: Some(None)` clears the
     /// stored mode). Skips dirty files (local writes win until flushed).
-    /// Returns true if applied.
+    /// `content_changed` is false for metadata-only updates (keeping the
+    /// staging cache valid). Returns true if applied.
     pub fn merge_remote_file(
         &mut self,
         ino: u64,
@@ -985,6 +1007,7 @@ impl InodeTable {
         size: Option<u64>,
         mtime: Option<SystemTime>,
         mode: Option<Option<u32>>,
+        content_changed: bool,
     ) -> bool {
         if !self.accepts_remote(ino, hash.as_deref()) {
             return false;
@@ -1004,9 +1027,11 @@ impl InodeTable {
         if let Some(mtime) = mtime {
             entry.mtime = mtime;
         }
-        // Remote moved under us; the staging cache (if any) no longer
-        // matches xet_hash (see update_remote_file).
-        entry.staging_is_current = false;
+        if content_changed {
+            // Remote moved under us; the staging cache (if any) no longer
+            // matches xet_hash (see update_remote_file).
+            entry.staging_is_current = false;
+        }
         true
     }
 
@@ -1323,7 +1348,7 @@ mod tests {
         let second = entry.dirty_generation;
         entry.apply_commit("h2", 1, second);
         assert!(entry.is_earlier_own_commit("h1"));
-        assert!(!table.merge_remote_file(ino, Some("h1".to_string()), Some(1), None, None));
+        assert!(!table.merge_remote_file(ino, Some("h1".to_string()), Some(1), None, None, true));
         assert_eq!(table.get(ino).unwrap().xet_hash.as_deref(), Some("h2"));
     }
 
@@ -1350,8 +1375,8 @@ mod tests {
             let generation = entry.dirty_generation;
             entry.apply_commit(hash, 1, generation);
         }
-        assert!(table.merge_remote_file(ino, Some("other".to_string()), Some(5), None, None));
-        assert!(table.merge_remote_file(ino, Some("h1".to_string()), Some(1), None, None));
+        assert!(table.merge_remote_file(ino, Some("other".to_string()), Some(5), None, None, true));
+        assert!(table.merge_remote_file(ino, Some("h1".to_string()), Some(1), None, None, true));
         assert_eq!(table.get(ino).unwrap().xet_hash.as_deref(), Some("h1"));
     }
 
@@ -1708,7 +1733,7 @@ mod tests {
         assert_eq!(a.xet_hash, Some("hash_a".to_string()));
         assert_eq!(a.etag, None);
         assert_eq!(a.size, 100);
-        assert_eq!(a.stored_perm, None);
+        assert_eq!(a.stored_mode, None);
         assert!(a.dirty, "a.txt should be dirty");
 
         let b = snapshot.iter().find(|s| s.ino == ino2).unwrap();

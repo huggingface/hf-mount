@@ -565,9 +565,31 @@ impl super::VirtualFs {
                             None if change.op == FollowOp::Add => uploaded_at(),
                             None => None,
                         };
-                        if inode_table.merge_remote_file(ino, change.xet_hash.clone(), change.size, mtime, change.mode)
-                        {
-                            queue_file_invalidation(&inode_table, ino, &mut inos_to_invalidate);
+                        // `Add` carries the file's full state (absent `mode` means no
+                        // stored mode), while `Update` is a partial delta (absent `mode`
+                        // means unchanged).
+                        let mode = match change.op {
+                            FollowOp::Add => Some(change.mode.flatten()),
+                            FollowOp::Update => change.mode,
+                            FollowOp::Delete => unreachable!(),
+                        };
+                        let content_changed = change.op == FollowOp::Add
+                            || change.xet_hash.is_some()
+                            || change.size.is_some()
+                            || change.uploaded_at.is_some();
+                        if inode_table.merge_remote_file(
+                            ino,
+                            change.xet_hash.clone(),
+                            change.size,
+                            mtime,
+                            mode,
+                            content_changed,
+                        ) {
+                            if content_changed {
+                                queue_file_invalidation(&inode_table, ino, &mut inos_to_invalidate);
+                            } else {
+                                inos_to_invalidate.push((ino, InvalKind::AttrOnly));
+                            }
                             applied.push(("update", &change.path));
                         }
                     }
@@ -682,7 +704,7 @@ impl super::VirtualFs {
 
                     let content_changed = changed || remote_size != local.size;
                     let remote_mtime = remote.stored_mtime();
-                    let meta_changed = inode::perm_bits(remote.mode) != local.stored_perm
+                    let meta_changed = inode::normalize_stored_mode(remote.mode) != local.stored_mode
                         || remote_mtime.is_some_and(|mtime| mtime != local.mtime);
 
                     if content_changed || meta_changed {
