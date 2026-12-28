@@ -5006,14 +5006,141 @@ fn flush_unlink_race_serializes_via_staging_lock() {
             "upload should have succeeded (the lock prevented the race)"
         );
 
-        // Hub commit (AddFile) ran before the unlink's pending delete drained.
+        // The file was never on the Hub, so the unlink queued no remote delete:
+        // committing it now would bring it back.
         let logs = hub.take_batch_log();
-        assert!(
-            logs.iter()
-                .flatten()
-                .any(|op| matches!(op, crate::hub_api::BatchOp::AddFile { path, .. } if path == "racy.txt")),
-            "AddFile should appear in the Hub log: {logs:?}"
-        );
+        assert!(logs.is_empty(), "an unlinked file must not be committed: {logs:?}");
+    });
+
+    vfs.shutdown();
+}
+
+/// Apply every batch in the Hub log to an empty bucket and return the paths
+/// that are left.
+fn bucket_after(logs: &[Vec<crate::hub_api::BatchOp>]) -> Vec<String> {
+    let mut paths = std::collections::BTreeSet::new();
+    for op in logs.iter().flatten() {
+        match op {
+            crate::hub_api::BatchOp::AddFile { path, .. } => paths.insert(path.clone()),
+            crate::hub_api::BatchOp::DeleteFile { path } => paths.remove(path),
+        };
+    }
+    paths.into_iter().collect()
+}
+
+/// Let one `batch_operations` call through a barrier of two.
+async fn pass_batch(barrier: &tokio::sync::Barrier) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), barrier.wait())
+        .await
+        .expect("a batch should have been sent");
+}
+
+/// #283: a file renamed while it is uploaded is committed at its new path.
+#[test]
+fn rename_during_upload_commits_new_path() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let gate = xet.install_upload_gate();
+        let (attr, fh) = vfs.create(ROOT_INODE, "tmp", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"payload").await.unwrap();
+        vfs.release(fh).await.unwrap();
+        gate.entered.notified().await;
+
+        vfs.rename(ROOT_INODE, "tmp", ROOT_INODE, "final", false).await.unwrap();
+        gate.release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        assert_eq!(bucket_after(&hub.take_batch_log()), ["final"]);
+        assert!(!vfs.inode_table.read().unwrap().get(attr.ino).unwrap().is_dirty());
+    });
+
+    vfs.shutdown();
+}
+
+/// #283: when the rename lands while the commit is in flight, the next flush
+/// moves the file on the Hub. A new file at the old path survives that.
+#[test]
+fn rename_during_commit_moves_file_on_hub() {
+    for reuse_old_path in [false, true] {
+        let hub = MockHub::new();
+        let xet = MockXet::new();
+        let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+        rt.block_on(async {
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            hub.set_batch_barrier(barrier.clone());
+            let dir = vfs.mkdir(ROOT_INODE, "incomplete", 0o755, 0, 0).await.unwrap();
+            let (attr, fh) = vfs.create(dir.ino, "shard", 0o644, 0, 0, None).await.unwrap();
+            write_blocking(&vfs, attr.ino, fh, 0, b"payload").await.unwrap();
+            vfs.release(fh).await.unwrap();
+            // Let the flush reach `batch_operations`, where the barrier holds it.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(vfs.inode_table.read().unwrap().get(attr.ino).unwrap().is_dirty());
+
+            vfs.rename(ROOT_INODE, "incomplete", ROOT_INODE, "done", false)
+                .await
+                .unwrap();
+            let mut expected = vec!["done/shard"];
+            if reuse_old_path {
+                let dir = vfs.mkdir(ROOT_INODE, "incomplete", 0o755, 0, 0).await.unwrap();
+                let (attr, fh) = vfs.create(dir.ino, "shard", 0o644, 0, 0, None).await.unwrap();
+                write_blocking(&vfs, attr.ino, fh, 0, b"second").await.unwrap();
+                vfs.release(fh).await.unwrap();
+                expected.push("incomplete/shard");
+            }
+            pass_batch(&barrier).await;
+            pass_batch(&barrier).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+            assert_eq!(bucket_after(&hub.take_batch_log()), expected);
+            let inodes = vfs.inode_table.read().unwrap();
+            let entry = inodes.get(attr.ino).unwrap();
+            assert!(!entry.is_dirty() && entry.pending_deletes.is_empty());
+        });
+
+        vfs.shutdown();
+    }
+}
+
+/// #283: a directory rename first moves its clean files on the Hub. A dirty
+/// file whose upload ends in the meantime is committed after the local move.
+#[test]
+fn flush_waits_for_directory_rename_in_flight() {
+    let hub = MockHub::new();
+    hub.add_dir("incomplete");
+    hub.add_file("incomplete/clean", 3, Some("hash"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        hub.set_batch_barrier(barrier.clone());
+        let gate = xet.install_upload_gate();
+        let dir = vfs.lookup(ROOT_INODE, "incomplete").await.unwrap();
+        let (attr, fh) = vfs.create(dir.ino, "shard", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"payload").await.unwrap();
+        vfs.release(fh).await.unwrap();
+        gate.entered.notified().await;
+
+        let vfs2 = vfs.clone();
+        let rename =
+            tokio::spawn(async move { vfs2.rename(ROOT_INODE, "incomplete", ROOT_INODE, "done", false).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        gate.release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let logs = hub.take_batch_log();
+        assert!(logs.is_empty(), "nothing may be committed during the rename: {logs:?}");
+
+        pass_batch(&barrier).await; // the rename
+        rename.await.unwrap().unwrap();
+        pass_batch(&barrier).await; // the flush
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert_eq!(bucket_after(&hub.take_batch_log()), ["done/clean", "done/shard"]);
+        assert!(!vfs.inode_table.read().unwrap().get(attr.ino).unwrap().is_dirty());
     });
 
     vfs.shutdown();
