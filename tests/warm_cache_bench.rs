@@ -56,6 +56,8 @@ async fn bench_xorb_reconstruction_cache() {
             mtime_nanos: 0,
             content_type: None,
             mode: None,
+            if_match: None,
+            if_none_match: None,
         }])
         .await
         .expect("batch add");

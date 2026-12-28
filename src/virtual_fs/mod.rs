@@ -2870,15 +2870,43 @@ impl VirtualFs {
             mtime,
             mode,
         )];
-        for old_path in &pending_deletes {
-            ops.push(BatchOp::DeleteFile { path: old_path.clone() });
+        for (old_path, if_match) in &pending_deletes {
+            ops.push(BatchOp::delete_file(old_path.clone(), if_match.clone()));
         }
 
-        if let Err(e) = self.hub_client.batch_operations(&ops).await {
-            error!("Failed to commit file {}: {}", full_path, e);
-            // CAS upload succeeded — preserve file_info for retry in release()
-            *channel.pending_info.lock().expect("pending_info poisoned") = Some(file_info);
-            return Err(e.to_errno());
+        let res = match self.hub_client.batch_operations(&ops).await {
+            Ok(res) => res,
+            Err(e) => {
+                error!("Failed to commit file {}: {}", full_path, e);
+                // CAS upload succeeded — preserve file_info for retry in release()
+                *channel.pending_info.lock().expect("pending_info poisoned") = Some(file_info);
+                return Err(e.to_errno());
+            }
+        };
+        if !res.is_ok() {
+            let is_pending_delete = |p: &str| pending_deletes.iter().any(|(dp, _)| dp == p);
+            let add_failure = res.failed.iter().find(|f| {
+                f.path == full_path
+                    && (!is_pending_delete(&f.path) || !(f.is_precondition_failed() || f.is_not_found()))
+            });
+            if let Some(failure) = add_failure {
+                error!("Failed to commit file {}: {}", full_path, failure);
+                *channel.pending_info.lock().expect("pending_info poisoned") = Some(file_info);
+                return Err(libc::EIO);
+            }
+            for failure in &res.failed {
+                if failure.is_precondition_failed() || failure.is_not_found() {
+                    debug!(
+                        "streaming_commit: deferred delete {} already modified or removed ({})",
+                        failure.path, failure
+                    );
+                } else {
+                    warn!(
+                        "streaming_commit: deferred delete {} failed ({}); AddFile for {} succeeded",
+                        failure.path, failure, full_path
+                    );
+                }
+            }
         }
 
         {
@@ -3307,20 +3335,61 @@ impl VirtualFs {
             None => source.ok_or(libc::ENOTSUP)?,
         };
 
-        // Phase 2: commit the alias to the Hub.
+        // Phase 2: commit the alias to the Hub with ifNoneMatch: "*" so a
+        // concurrent remote create at the destination fails with EEXIST instead
+        // of silently overwriting. If a local unlink queued a delete for this
+        // destination in advanced mode, flush it first so it doesn't trigger a
+        // spurious 412.
+        if let Some(fm) = &self.flush_manager
+            && fm.has_pending_delete(&new_full_path)
+        {
+            fm.flush_deletes().await;
+        }
         let now = SystemTime::now();
         let ops = [BatchOp::add_file(
             new_full_path.clone(),
             source.xet_hash.clone(),
             source.mtime,
             source.stored_mode,
-        )];
-        if let Err(e) = self.hub_client.batch_operations(&ops).await {
-            error!(
-                "link: failed to commit {} as alias of {}: {}",
-                new_full_path, source.path, e
-            );
-            return Err(e.to_errno());
+        )
+        .with_if_none_match("*")];
+        match self.hub_client.batch_operations(&ops).await {
+            Ok(res) if res.is_ok() => {}
+            Ok(res) => {
+                if res.failed.iter().any(|f| f.is_precondition_failed()) {
+                    debug!(
+                        "link: destination {} already exists remotely (precondition_failed)",
+                        new_full_path
+                    );
+                    self.negative_cache_remove(&new_full_path);
+                    self.inode_table
+                        .write()
+                        .expect("inodes poisoned")
+                        .invalidate_children(newparent);
+                    return Err(libc::EEXIST);
+                }
+                error!(
+                    "link: failed to commit {} as alias of {}: {:?}",
+                    new_full_path, source.path, res.failed
+                );
+                return Err(libc::EIO);
+            }
+            Err(e) if e.status() == Some(412) => {
+                debug!("link: destination {} already exists remotely (412)", new_full_path);
+                self.negative_cache_remove(&new_full_path);
+                self.inode_table
+                    .write()
+                    .expect("inodes poisoned")
+                    .invalidate_children(newparent);
+                return Err(libc::EEXIST);
+            }
+            Err(e) => {
+                error!(
+                    "link: failed to commit {} as alias of {}: {}",
+                    new_full_path, source.path, e
+                );
+                return Err(e.to_errno());
+            }
         }
 
         self.negative_cache_remove(&new_full_path);
@@ -3388,7 +3457,7 @@ impl VirtualFs {
         // lock acquisition, and holding the OLD inode's lock would leave the
         // replacement unserialized. Advanced mode takes no lock, so it skips
         // the pre-lookup and never retries.
-        let (ino, full_path, needs_remote_delete, dirty, commit_guard) = loop {
+        let (ino, full_path, xet_hash, needs_remote_delete, dirty, commit_guard) = loop {
             let (locked_ino, commit_guard) = if !self.advanced_writes {
                 let target_ino = {
                     let inodes = self.inode_table.read().expect("inodes poisoned");
@@ -3428,6 +3497,7 @@ impl VirtualFs {
             break (
                 entry.inode,
                 entry.full_path.to_string(),
+                entry.xet_hash.clone(),
                 needs_remote,
                 entry.is_dirty(),
                 commit_guard,
@@ -3453,20 +3523,32 @@ impl VirtualFs {
             return Err(libc::EPERM);
         }
 
-        // Advanced writes: queue delete for batched flush in the flush_loop.
-        // Simple mode: delete synchronously (one HTTP call per unlink).
+        // Advanced writes: queue delete (with if_match) for batched flush in
+        // the flush_loop so a delayed delete can't clobber a newer remote file.
+        // Simple mode: delete synchronously and unconditionally (POSIX `rm`
+        // should not fail with ESTALE on a stale cached hash).
         if needs_remote_delete {
             if let Some(fm) = &self.flush_manager {
-                fm.enqueue_delete(full_path.clone());
-            } else if let Err(e) = self
-                .hub_client
-                .batch_operations(&[BatchOp::DeleteFile {
-                    path: full_path.clone(),
-                }])
-                .await
-            {
-                error!("Remote delete failed for {}: {}", full_path, e);
-                return Err(e.to_errno());
+                fm.enqueue_delete(full_path.clone(), xet_hash);
+            } else {
+                match self
+                    .hub_client
+                    .batch_operations(&[BatchOp::delete_file(full_path.clone(), None)])
+                    .await
+                {
+                    Ok(res) if res.is_ok() => {}
+                    Ok(res) if res.failed.iter().all(|f| f.is_not_found()) => {
+                        debug!("Remote delete for {}: already removed remotely", full_path);
+                    }
+                    Ok(res) => {
+                        error!("Remote delete failed for {}: {:?}", full_path, res.failed);
+                        return Err(libc::EIO);
+                    }
+                    Err(e) => {
+                        error!("Remote delete failed for {}: {}", full_path, e);
+                        return Err(e.to_errno());
+                    }
+                }
             }
         }
 
@@ -3757,7 +3839,18 @@ impl VirtualFs {
         let remote_mutated = if self.overlay() {
             false
         } else {
-            self.rename_remote(&info).await?
+            match self.rename_remote(&info).await {
+                Ok(mutated) => mutated,
+                Err(libc::EEXIST) if no_replace => {
+                    self.negative_cache_remove(&info.new_full_path);
+                    self.inode_table
+                        .write()
+                        .expect("inodes poisoned")
+                        .invalidate_children(newparent);
+                    return Err(libc::EEXIST);
+                }
+                Err(e) => return Err(e),
+            }
         };
         let old_path = info.old_path.clone();
 
@@ -3907,48 +4000,130 @@ impl VirtualFs {
             xet_hash: src.xet_hash.clone(),
             is_dirty: src.is_dirty(),
             new_full_path,
+            no_replace,
             remote_files,
         };
         inodes.add_rename(info.old_path.clone(), info.new_full_path.clone());
         Ok(info)
     }
 
-    /// Phase 2: send batch rename ops to the Hub (add new paths + delete old ones).
+    /// Phase 2: send batch rename ops to the Hub in two sequential batches
+    /// (adds first, then conditional deletes) so a failed add — especially
+    /// `RENAME_NOREPLACE` hitting `ifNoneMatch: "*"` — never deletes `old_path`.
+    ///
+    /// For single-file `RENAME_NOREPLACE` this is atomic. For a multi-file
+    /// directory rename with `RENAME_NOREPLACE`, the Hub evaluates each `addFile`
+    /// independently, so earlier children may already have been added before a
+    /// conflicting child fails; the old paths are still preserved intact.
+    ///
     /// Returns true if remote operations were actually sent, false if skipped
     /// (e.g. dirty file with no remote presence).
     async fn rename_remote(&self, info: &RenameInfo) -> VirtualFsResult<bool> {
         if info.remote_files.is_empty() {
             return Ok(false);
         }
-        // Hub batch API requires all adds before all deletes. Re-adding keeps
-        // mtime and mode: addFile clears whatever it omits.
-        let mut ops = Vec::with_capacity(info.remote_files.len() * 2);
-        let mut deletes = Vec::with_capacity(info.remote_files.len());
+        // If RENAME_NOREPLACE targets a path with a locally-queued remote delete
+        // in advanced mode, flush deletes first so the old remote object doesn't
+        // trigger a spurious 412.
+        if info.no_replace
+            && let Some(fm) = &self.flush_manager
+            && (fm.has_pending_delete(&info.new_full_path)
+                || (info.kind == InodeKind::Directory
+                    && fm.has_pending_delete_prefix(&format!("{}/", info.new_full_path))))
+        {
+            fm.flush_deletes().await;
+        }
+
+        // Re-adding keeps mtime and mode: addFile clears whatever it omits.
+        let mut add_ops = Vec::with_capacity(info.remote_files.len());
+        let mut delete_ops = Vec::with_capacity(info.remote_files.len());
         for file in &info.remote_files {
             let suffix = file.path.strip_prefix(&info.old_path).unwrap_or(&file.path);
             let new_path = format!("{}{}", info.new_full_path, suffix);
-            ops.push(BatchOp::add_file(
-                new_path,
-                file.xet_hash.clone(),
-                file.mtime,
-                file.mode,
-            ));
-            deletes.push(BatchOp::DeleteFile {
-                path: file.path.clone(),
-            });
+            let mut add = BatchOp::add_file(new_path, file.xet_hash.clone(), file.mtime, file.mode);
+            if info.no_replace {
+                add = add.with_if_none_match("*");
+            }
+            add_ops.push(add);
+            delete_ops.push(BatchOp::delete_file(file.path.clone(), Some(file.xet_hash.clone())));
         }
-        ops.append(&mut deletes);
 
         debug!(
-            "rename_remote: {} -> {} ops={}",
+            "rename_remote: {} -> {} files={} no_replace={}",
             info.old_path,
             info.new_full_path,
-            ops.len()
+            add_ops.len(),
+            info.no_replace,
         );
-        if let Err(e) = self.hub_client.batch_operations(&ops).await {
-            error!("Failed to rename {} -> {}: {}", info.old_path, info.new_full_path, e);
-            return Err(e.to_errno());
+
+        // Step 1: add destination path(s). Never send deletes if any add fails.
+        let add_res = match self.hub_client.batch_operations(&add_ops).await {
+            Ok(res) => res,
+            Err(e) if info.no_replace && e.status() == Some(412) => {
+                debug!(
+                    "rename_remote: RENAME_NOREPLACE conflict (412) {} -> {}",
+                    info.old_path, info.new_full_path
+                );
+                return Err(libc::EEXIST);
+            }
+            Err(e) => {
+                error!(
+                    "Failed to rename (add) {} -> {}: {}",
+                    info.old_path, info.new_full_path, e
+                );
+                return Err(e.to_errno());
+            }
+        };
+        if !add_res.is_ok() {
+            if info.no_replace && add_res.failed.iter().any(|f| f.is_precondition_failed()) {
+                debug!(
+                    "rename_remote: RENAME_NOREPLACE conflict {} -> {}: {:?}",
+                    info.old_path, info.new_full_path, add_res.failed
+                );
+                return Err(libc::EEXIST);
+            }
+            error!(
+                "Failed to rename (add) {} -> {}: {:?}",
+                info.old_path, info.new_full_path, add_res.failed
+            );
+            return Err(libc::EIO);
         }
+
+        // Step 2: conditionally delete source path(s) with ifMatch so we never
+        // delete a newer version written by another mount. precondition_failed
+        // or not_found on delete is non-fatal (source was already replaced or removed).
+        match self.hub_client.batch_operations(&delete_ops).await {
+            Ok(del_res) => {
+                for failure in &del_res.failed {
+                    if failure.is_precondition_failed() || failure.is_not_found() {
+                        info!(
+                            "rename_remote: source {} already modified or removed remotely ({}); continuing",
+                            failure.path, failure
+                        );
+                    } else {
+                        error!(
+                            "Failed to rename (delete) {} -> {}: {} ({})",
+                            info.old_path, info.new_full_path, failure.path, failure
+                        );
+                        return Err(libc::EIO);
+                    }
+                }
+            }
+            Err(e) if matches!(e.status(), Some(404 | 412)) => {
+                info!(
+                    "rename_remote: source {} already modified or removed remotely ({}); continuing",
+                    info.old_path, e
+                );
+            }
+            Err(e) => {
+                error!(
+                    "Failed to rename (delete) {} -> {}: {}",
+                    info.old_path, info.new_full_path, e
+                );
+                return Err(e.to_errno());
+            }
+        }
+
         {
             let mut inodes = self.inode_table.write().expect("inodes poisoned");
             for file in &info.remote_files {
@@ -4030,17 +4205,21 @@ impl VirtualFs {
             }
         }
 
-        // Dirty file with a remote presence: record old path for deletion at flush time.
+        // Dirty file with a remote presence: record old path + hash for
+        // conditional deletion at flush time.
         if info.is_dirty
             && info.kind == InodeKind::File
             && info.xet_hash.is_some()
             && let Some(entry) = inodes.get_mut(info.ino)
         {
-            entry.pending_deletes.push(info.old_path.clone());
+            entry
+                .pending_deletes
+                .push((info.old_path.clone(), info.xet_hash.clone()));
         }
 
         // Dirty descendants of a renamed directory: record their old remote paths
-        // for deletion at flush time (clean descendants are handled in rename_remote).
+        // and hashes for conditional deletion at flush time (clean descendants
+        // are handled in rename_remote).
         if info.kind == InodeKind::Directory {
             let mut stack = vec![info.ino];
             while let Some(dir_ino) = stack.pop() {
@@ -4051,8 +4230,9 @@ impl VirtualFs {
                         match child.kind {
                             InodeKind::File if child.is_dirty() && child.xet_hash.is_some() => {
                                 let old_path = child.full_path.to_string();
+                                let old_hash = child.xet_hash.clone();
                                 if let Some(child_mut) = inodes.get_mut(child_ref.ino) {
-                                    child_mut.pending_deletes.push(old_path);
+                                    child_mut.pending_deletes.push((old_path, old_hash));
                                 }
                             }
                             InodeKind::Directory => stack.push(child_ref.ino),
@@ -4276,11 +4456,15 @@ impl VirtualFs {
                 (
                     Some(MetadataUpdate::Commit {
                         path,
+                        xet_hash,
                         mtime: sent_mtime,
                         mode: sent_mode,
                     }),
                     previous,
-                ) => self.send_metadata(ino, path, sent_mtime, sent_mode, previous).await,
+                ) => {
+                    self.send_metadata(ino, path, xet_hash, sent_mtime, sent_mode, previous)
+                        .await
+                }
                 (Some(MetadataUpdate::Flush), _) => {
                     self.schedule_flush(ino);
                     Ok(())
@@ -4341,28 +4525,59 @@ impl VirtualFs {
         }
         Some(MetadataUpdate::Commit {
             path: entry.full_path.to_string(),
+            xet_hash: entry.xet_hash.clone()?,
             mtime,
             mode,
         })
     }
 
-    /// Send a clean entry's pending mode and/or mtime as `updateMetadata`.
+    /// Send a clean entry's pending mode and/or mtime as `updateMetadata`
+    /// guarded by `ifMatch: xet_hash`.
     /// Called under the per-inode `staging.lock(ino)`, so commit/rollback is
     /// serialized with other metadata mutations and streaming commits.
     async fn send_metadata(
         &self,
         ino: u64,
         path: String,
+        xet_hash: String,
         mtime: Option<SystemTime>,
         mode: Option<u32>,
         previous: (u16, u32, SystemTime, bool),
     ) -> VirtualFsResult<()> {
-        let result = self
-            .hub_client
-            .batch_operations(&[BatchOp::update_metadata(path.clone(), mtime, mode)])
-            .await;
+        let op = BatchOp::update_metadata(path.clone(), mtime, mode).with_if_match(xet_hash);
+        let outcome: VirtualFsResult<()> = match self.hub_client.batch_operations(&[op]).await {
+            Ok(res) if res.is_ok() => Ok(()),
+            Ok(res) => {
+                let failure = res.failure_for(&path).or_else(|| res.failed.first());
+                let errno = match failure {
+                    Some(f) if f.is_precondition_failed() => {
+                        warn!("Metadata update of {} precondition failed: {}", path, f);
+                        libc::ESTALE
+                    }
+                    Some(f) if f.is_not_found() => {
+                        warn!("Metadata update of {} target not found: {}", path, f);
+                        libc::ENOENT
+                    }
+                    Some(f) => {
+                        error!("Metadata update of {} failed: {}", path, f);
+                        libc::EIO
+                    }
+                    None => libc::EIO,
+                };
+                Err(errno)
+            }
+            Err(e) => {
+                error!("Metadata update of {} failed: {}", path, e);
+                let errno = match e.status() {
+                    Some(412) => libc::ESTALE,
+                    Some(404) => libc::ENOENT,
+                    _ => e.to_errno(),
+                };
+                Err(errno)
+            }
+        };
         if let Some(entry) = self.inode_table.write().expect("inodes poisoned").get_mut(ino) {
-            if result.is_ok() {
+            if outcome.is_ok() {
                 entry.committed_metadata(mtime, mode.map(Some));
             } else {
                 // Roll back only fields still dirty (a concurrent rename may
@@ -4379,12 +4594,11 @@ impl VirtualFs {
                     entry.mtime = previous.2;
                     entry.mtime_stored = previous.3;
                 }
+                // Force next lookup to refresh remote state.
+                entry.last_revalidated = None;
             }
         }
-        result.map_err(|e| {
-            error!("Metadata update of {} failed: {}", path, e);
-            e.to_errno()
-        })
+        outcome
     }
 
     /// Read a file inode's fields into a `FileEntry` snapshot.
@@ -4438,6 +4652,7 @@ struct RenameInfo {
     xet_hash: Option<String>,
     is_dirty: bool,
     new_full_path: String,
+    no_replace: bool,
     /// Clean files to rename on the remote: the source itself, or its
     /// descendants for a directory.
     remote_files: Vec<RemoteFile>,
@@ -4510,7 +4725,7 @@ struct InodeSnapshot {
     mtime_stored: bool,
     mode: u16,
     stored_file_type: u32,
-    pending_deletes: Vec<String>,
+    pending_deletes: Vec<(String, Option<String>)>,
     /// false for create() (new file), true for open(O_TRUNC) (overwrite).
     existed_before: bool,
 }
@@ -4563,6 +4778,7 @@ enum MetadataUpdate {
     /// Send these fields now as `updateMetadata`.
     Commit {
         path: String,
+        xet_hash: String,
         mtime: Option<SystemTime>,
         mode: Option<u32>,
     },

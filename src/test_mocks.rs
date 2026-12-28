@@ -11,7 +11,7 @@ use xet_data::processing::XetFileInfo;
 
 use crate::error::{Error, Result};
 use crate::follow::{FollowEvent, FollowStreamOps};
-use crate::hub_api::{BatchOp, HeadFileInfo, HubOps, SourceKind, TreeEntry};
+use crate::hub_api::{BatchOp, BatchResult, HeadFileInfo, HubOps, SourceKind, TreeEntry};
 use crate::overlay::OverlayBacking;
 use crate::xet::{DownloadStreamOps, StagingDir, StreamingWriterOps, XetOps};
 
@@ -23,6 +23,7 @@ pub struct MockHub {
     pub batch_log: Mutex<Vec<Vec<BatchOp>>>,
     batch_fail_count: AtomicU32,
     batch_fail_status: Mutex<Option<u16>>,
+    batch_next_results: Mutex<VecDeque<BatchResult>>,
     batch_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     batch_calls: AtomicU32,
     /// HTTP status for the next list_tree failure.
@@ -63,6 +64,7 @@ impl MockHub {
             batch_log: Mutex::new(Vec::new()),
             batch_fail_count: AtomicU32::new(0),
             batch_fail_status: Mutex::new(None),
+            batch_next_results: Mutex::new(VecDeque::new()),
             batch_barrier: Mutex::new(None),
             batch_calls: AtomicU32::new(0),
             list_tree_fail_status: Mutex::new(None),
@@ -161,6 +163,12 @@ impl MockHub {
     pub fn fail_next_batch_with_status(&self, n: u32, status: u16) {
         *self.batch_fail_status.lock().unwrap() = Some(status);
         self.batch_fail_count.store(n, Ordering::SeqCst);
+    }
+
+    /// Queue a scripted `BatchResult` (e.g. partial 200 failure or 412/422 JSON
+    /// body) to be returned by the next `batch_operations` call.
+    pub fn fail_next_batch_with_result(&self, result: BatchResult) {
+        self.batch_next_results.lock().unwrap().push_back(result);
     }
 
     pub fn fail_next_head(&self) {
@@ -333,7 +341,7 @@ impl HubOps for MockHub {
         }
     }
 
-    async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()> {
+    async fn batch_operations(&self, ops: &[BatchOp]) -> Result<BatchResult> {
         self.batch_calls.fetch_add(1, Ordering::SeqCst);
         // Await barrier if set (for TOCTOU tests)
         let barrier = self.batch_barrier.lock().unwrap().clone();
@@ -348,7 +356,10 @@ impl HubOps for MockHub {
             return Err(mock_error(status, "mock batch_operations failure"));
         }
         self.batch_log.lock().unwrap().push(ops.to_vec());
-        Ok(())
+        if let Some(result) = self.batch_next_results.lock().unwrap().pop_front() {
+            return Ok(result);
+        }
+        Ok(BatchResult::ok())
     }
 
     async fn download_file_http(&self, _path: &str, dest: &Path) -> Result<()> {

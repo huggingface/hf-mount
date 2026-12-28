@@ -8,7 +8,7 @@ use tracing::{debug, error, info, warn};
 use xet_data::processing::XetFileInfo;
 
 use crate::error::{Error, Result};
-use crate::hub_api::{BatchOp, HubOps};
+use crate::hub_api::{BatchFailure, BatchOp, BatchResult, HubOps};
 use crate::xet::XetOps;
 
 use super::inode::InodeTable;
@@ -60,13 +60,17 @@ async fn upload_with_timeout(
 
 // ── FlushManager ──────────────────────────────────────────────────────
 
+/// A queued remote delete: `(path, if_match)`.
+type PendingDelete = (String, Option<String>);
+
 pub(crate) struct FlushManager {
     tx: Mutex<Option<mpsc::UnboundedSender<FlushSignal>>>,
     handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     errors: Arc<Mutex<HashMap<u64, String>>>,
-    /// Queued remote delete paths. Shared with flush_loop, flushed in batch cycle and shutdown.
-    pending_deletes: Arc<Mutex<Vec<String>>>,
+    /// Queued remote `(path, if_match)` deletes. Shared with flush_loop, flushed in batch cycle and shutdown.
+    pending_deletes: Arc<Mutex<Vec<PendingDelete>>>,
     hub_client: Arc<dyn HubOps>,
+    inodes: Arc<RwLock<InodeTable>>,
     /// Ensures shutdown runs exactly once. Subsequent calls are no-ops.
     shutdown_once: Once,
 }
@@ -110,12 +114,13 @@ impl FlushManager {
         let bg_errors = errors.clone();
         let bg_deletes = pending_deletes.clone();
         let bg_hub = hub_client.clone();
+        let bg_inodes = inodes.clone();
         let handle = runtime.spawn(flush_loop(
             rx,
             xet_sessions,
             staging,
             bg_hub,
-            inodes,
+            bg_inodes,
             bg_errors,
             debounce,
             max_batch_window,
@@ -128,6 +133,7 @@ impl FlushManager {
             errors,
             pending_deletes,
             hub_client,
+            inodes,
             shutdown_once: Once::new(),
         }
     }
@@ -147,12 +153,13 @@ impl FlushManager {
 
     // ── Remote delete queue ─────────────────────────────────────────
 
-    /// Queue a path for batched remote deletion (flushed in next flush_loop cycle).
-    pub(crate) fn enqueue_delete(&self, path: String) {
+    /// Queue a path (with optional `if_match` hash) for batched remote deletion
+    /// (flushed in next flush_loop cycle).
+    pub(crate) fn enqueue_delete(&self, path: String, if_match: Option<String>) {
         self.pending_deletes
             .lock()
             .expect("pending_deletes poisoned")
-            .push(path);
+            .push((path, if_match));
         // Wake flush_loop so it drains pending_deletes even without dirty inodes.
         if let Some(tx) = self.tx.lock().expect("flush_tx poisoned").as_ref() {
             let _ = tx.send(FlushSignal::WakeDeletes);
@@ -163,7 +170,7 @@ impl FlushManager {
     pub(crate) fn cancel_delete(&self, path: &str) {
         let mut q = self.pending_deletes.lock().expect("pending_deletes poisoned");
         if !q.is_empty() {
-            q.retain(|p| p != path);
+            q.retain(|(p, _)| p != path);
         }
     }
 
@@ -171,13 +178,31 @@ impl FlushManager {
     pub(crate) fn cancel_delete_prefix(&self, prefix: &str) {
         let mut q = self.pending_deletes.lock().expect("pending_deletes poisoned");
         if !q.is_empty() {
-            q.retain(|p| !p.starts_with(prefix));
+            q.retain(|(p, _)| !p.starts_with(prefix));
         }
+    }
+
+    /// True when a remote delete for `path` is still queued locally.
+    pub(crate) fn has_pending_delete(&self, path: &str) -> bool {
+        self.pending_deletes
+            .lock()
+            .expect("pending_deletes poisoned")
+            .iter()
+            .any(|(p, _)| p == path)
+    }
+
+    /// True when any queued remote delete lies under `prefix` (including trailing `/`).
+    pub(crate) fn has_pending_delete_prefix(&self, prefix: &str) -> bool {
+        self.pending_deletes
+            .lock()
+            .expect("pending_deletes poisoned")
+            .iter()
+            .any(|(p, _)| p.starts_with(prefix))
     }
 
     /// Flush all queued remote deletes in a single batch API call.
     pub(crate) async fn flush_deletes(&self) {
-        flush_pending_deletes(&self.pending_deletes, &*self.hub_client).await;
+        flush_pending_deletes(&self.pending_deletes, &*self.hub_client, &self.inodes).await;
     }
 
     // ── Shutdown ────────────────────────────────────────────────────
@@ -269,7 +294,7 @@ async fn flush_loop(
     flush_errors: Arc<Mutex<HashMap<u64, String>>>,
     debounce: Duration,
     max_batch_window: Duration,
-    pending_deletes: Arc<Mutex<Vec<String>>>,
+    pending_deletes: Arc<Mutex<Vec<PendingDelete>>>,
 ) {
     loop {
         // Wait for the first signal
@@ -298,7 +323,7 @@ async fn flush_loop(
         }
 
         // Flush queued remote deletes alongside dirty writes.
-        flush_pending_deletes(&pending_deletes, &*hub_client).await;
+        flush_pending_deletes(&pending_deletes, &*hub_client, &inodes).await;
 
         // Extract dirty inode IDs (WakeDeletes signals carry no inode).
         let dirty_inos: Vec<u64> = signals
@@ -334,27 +359,76 @@ async fn flush_loop(
 /// get re-uploaded, clean renames send their own batch ops. The window is bounded by a
 /// single Hub round-trip (~100ms). Could be fixed with an in-flight set, but not worth
 /// the complexity given the self-healing behavior.
-async fn flush_pending_deletes(queue: &Mutex<Vec<String>>, hub_client: &dyn HubOps) {
-    let paths: Vec<String> = {
+async fn flush_pending_deletes(
+    queue: &Mutex<Vec<PendingDelete>>,
+    hub_client: &dyn HubOps,
+    inodes: &RwLock<InodeTable>,
+) {
+    let entries: Vec<PendingDelete> = {
         let mut pending = queue.lock().expect("pending_deletes poisoned");
         if pending.is_empty() {
             return;
         }
         std::mem::take(&mut *pending)
     };
-    let count = paths.len();
-    let ops: Vec<BatchOp> = paths.into_iter().map(|path| BatchOp::DeleteFile { path }).collect();
+    let count = entries.len();
+    let ops: Vec<BatchOp> = entries
+        .into_iter()
+        .map(|(path, if_match)| BatchOp::delete_file(path, if_match))
+        .collect();
     info!("Flushing {count} queued remote deletes");
-    if let Err(e) = hub_client.batch_operations(&ops).await {
-        error!("Batch remote delete failed: {}", e);
-        // Re-queue paths from the failed ops for retry.
-        let mut pending = queue.lock().expect("pending_deletes poisoned");
-        for op in ops {
-            if let BatchOp::DeleteFile { path } = op {
-                pending.push(path);
+    let to_requeue: Vec<PendingDelete> = match hub_client.batch_operations(&ops).await {
+        Ok(res) if res.is_ok() => return,
+        Ok(res) => {
+            let failed_by_path: HashMap<&str, &BatchFailure> =
+                res.failed.iter().map(|f| (f.path.as_str(), f)).collect();
+            let mut retry = Vec::new();
+            for op in ops {
+                if let BatchOp::DeleteFile { path, if_match } = op
+                    && let Some(failure) = failed_by_path.get(path.as_str())
+                {
+                    if failure.is_precondition_failed() || failure.is_not_found() {
+                        info!(
+                            "Dropping queued remote delete for {}: already modified or removed ({})",
+                            path, failure
+                        );
+                    } else {
+                        error!("Queued remote delete failed for {}: {}", path, failure);
+                        retry.push((path, if_match));
+                    }
+                }
             }
+            retry
         }
-        warn!("{count} remote delete(s) re-queued for retry");
+        Err(e) if matches!(e.status(), Some(404 | 412)) => {
+            info!("Dropping {count} queued remote delete(s): already modified or removed ({e})");
+            return;
+        }
+        Err(e) => {
+            error!("Batch remote delete failed: {}", e);
+            ops.into_iter()
+                .filter_map(|op| match op {
+                    BatchOp::DeleteFile { path, if_match } => Some((path, if_match)),
+                    _ => None,
+                })
+                .collect()
+        }
+    };
+    if to_requeue.is_empty() {
+        return;
+    }
+    // Skip re-queueing any path already reclaimed by a newly created/renamed local file.
+    let live_check = inodes.read().expect("inodes poisoned");
+    let filtered: Vec<PendingDelete> = to_requeue
+        .into_iter()
+        .filter(|(path, _)| live_check.get_by_path(path).is_none())
+        .collect();
+    drop(live_check);
+    if !filtered.is_empty() {
+        let requeued = filtered.len();
+        let mut pending = queue.lock().expect("pending_deletes poisoned");
+        pending.extend(filtered);
+        warn!("{requeued} remote delete(s) re-queued for retry");
     }
 }
 
@@ -362,7 +436,7 @@ struct FlushItem {
     ino: u64,
     full_path: String,
     staging_path: PathBuf,
-    pending_deletes: Vec<String>,
+    pending_deletes: Vec<(String, Option<String>)>,
     dirty_generation: u64,
     size: u64,
     /// Hash from the last successful commit, used to skip redundant Hub commits
@@ -381,6 +455,7 @@ struct FlushItem {
 struct MetadataItem {
     ino: u64,
     full_path: String,
+    xet_hash: String,
     mtime: Option<SystemTime>,
     mode: Option<u32>,
 }
@@ -558,8 +633,8 @@ async fn flush_batch(
                 item.mtime,
                 item.mode,
             ));
-            for old_path in &item.pending_deletes {
-                delete_ops.push(BatchOp::DeleteFile { path: old_path.clone() });
+            for (old_path, if_match) in &item.pending_deletes {
+                delete_ops.push(BatchOp::delete_file(old_path.clone(), if_match.clone()));
             }
         }
 
@@ -580,31 +655,63 @@ async fn flush_batch(
         }
 
         ops.append(&mut delete_ops);
-        changed_count = unchanged.iter().filter(|u| !**u).count();
-        unchanged_count = unchanged.len() - changed_count;
+        unchanged_count = unchanged.iter().filter(|u| **u).count();
 
         if !ops.is_empty() {
-            if let Err(e) = hub_client.batch_operations(&ops).await {
-                error!("Batch commit failed: {}", e);
-                let msg = format!("commit failed: {e}");
-                let mut errs = flush_errors.lock().expect("flush_errors poisoned");
-                for (i, item) in to_flush.iter().enumerate() {
-                    if !unchanged[i] {
-                        errs.insert(item.ino, msg.clone());
+            match hub_client.batch_operations(&ops).await {
+                Err(e) => {
+                    error!("Batch commit failed: {}", e);
+                    let msg = format!("commit failed: {e}");
+                    let mut errs = flush_errors.lock().expect("flush_errors poisoned");
+                    for (i, item) in to_flush.iter().enumerate() {
+                        if !unchanged[i] {
+                            errs.insert(item.ino, msg.clone());
+                        }
                     }
                 }
-            } else {
-                let mut inode_table = inodes.write().expect("inodes poisoned");
-                for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
-                    if !unchanged[i]
-                        && let Some(entry) = inode_table.get_mut(item.ino)
-                    {
-                        entry.apply_commit(
-                            file_info.hash(),
-                            file_info.file_size().expect("upload returned XetFileInfo without size"),
-                            item.dirty_generation,
-                        );
-                        entry.committed_metadata(Some(item.mtime), Some(item.mode));
+                Ok(res) => {
+                    // Identify failed AddFile paths while ignoring precondition_failed /
+                    // not_found errors from deferred pending_deletes DeleteFile ops.
+                    let pending_delete_paths: HashSet<&str> = to_flush
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !unchanged[*i])
+                        .flat_map(|(_, item)| item.pending_deletes.iter().map(|(p, _)| p.as_str()))
+                        .collect();
+                    let mut failed_adds: HashMap<&str, &BatchFailure> = HashMap::new();
+                    for failure in &res.failed {
+                        if pending_delete_paths.contains(failure.path.as_str())
+                            && (failure.is_precondition_failed() || failure.is_not_found())
+                        {
+                            debug!(
+                                "flush_batch: deferred delete {} already modified or removed ({})",
+                                failure.path, failure
+                            );
+                            continue;
+                        }
+                        failed_adds.insert(failure.path.as_str(), failure);
+                    }
+
+                    let mut inode_table = inodes.write().expect("inodes poisoned");
+                    let mut errs = flush_errors.lock().expect("flush_errors poisoned");
+                    for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
+                        if unchanged[i] {
+                            continue;
+                        }
+                        if let Some(failure) = failed_adds.get(item.full_path.as_str()) {
+                            error!("Batch commit failed for {}: {}", item.full_path, failure);
+                            errs.insert(item.ino, format!("commit failed: {failure}"));
+                            continue;
+                        }
+                        if let Some(entry) = inode_table.get_mut(item.ino) {
+                            entry.apply_commit(
+                                file_info.hash(),
+                                file_info.file_size().expect("upload returned XetFileInfo without size"),
+                                item.dirty_generation,
+                            );
+                            entry.committed_metadata(Some(item.mtime), Some(item.mode));
+                        }
+                        changed_count += 1;
                     }
                 }
             }
@@ -620,9 +727,10 @@ async fn flush_batch(
             .iter()
             .filter_map(|&ino| {
                 let entry = inode_table.get(ino)?;
-                if entry.nlink == 0 || entry.is_dirty() || !entry.meta_dirty() || entry.xet_hash.is_none() {
+                if entry.nlink == 0 || entry.is_dirty() || !entry.meta_dirty() {
                     return None;
                 }
+                let xet_hash = entry.xet_hash.clone()?;
                 let mtime = entry.mtime_dirty.then_some(entry.mtime);
                 let mode = entry.mode_dirty.then(|| entry.stored_mode()).flatten();
                 if mtime.is_none() && mode.is_none() {
@@ -631,6 +739,7 @@ async fn flush_batch(
                 Some(MetadataItem {
                     ino,
                     full_path: entry.full_path.to_string(),
+                    xet_hash,
                     mtime,
                     mode,
                 })
@@ -654,11 +763,47 @@ async fn flush_batch(
     }
 }
 
-/// Returns true for permanent path/payload rejections (400/404/422, e.g. when
-/// a clean file was deleted or renamed remotely before its metadata update
-/// flushed). Auth errors (401/403) are excluded so token rotation can recover.
+/// Returns true for permanent path/payload rejections (400/404/412/422, e.g.
+/// when a clean file was deleted, replaced, or renamed remotely before its
+/// metadata update flushed). Auth errors (401/403) are excluded so token
+/// rotation can recover.
 fn is_permanent_client_error(e: &Error) -> bool {
-    matches!(e.status(), Some(400 | 404 | 422))
+    matches!(e.status(), Some(400 | 404 | 412 | 422))
+}
+
+fn apply_metadata_batch_result(
+    items: &[MetadataItem],
+    res: &BatchResult,
+    inodes: &RwLock<InodeTable>,
+    flush_errors: &Mutex<HashMap<u64, String>>,
+) -> usize {
+    let failed_by_path: HashMap<&str, &BatchFailure> = res.failed.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut committed = 0;
+    let mut inode_table = inodes.write().expect("inodes poisoned");
+    let mut errs = flush_errors.lock().expect("flush_errors poisoned");
+    for item in items {
+        if let Some(failure) = failed_by_path.get(item.full_path.as_str()) {
+            if failure.is_precondition_failed() || failure.is_not_found() {
+                warn!(
+                    "Dropping rejected metadata update for {} ({}): {}",
+                    item.full_path, item.ino, failure
+                );
+                if let Some(entry) = inode_table.get_mut(item.ino) {
+                    entry.clear_meta_dirty(item.mtime, item.mode);
+                    entry.last_revalidated = None;
+                }
+            } else {
+                error!("Metadata update commit failed for {}: {}", item.full_path, failure);
+                errs.insert(item.ino, format!("commit failed: {failure}"));
+            }
+        } else {
+            if let Some(entry) = inode_table.get_mut(item.ino) {
+                entry.committed_metadata(item.mtime, item.mode.map(Some));
+            }
+            committed += 1;
+        }
+    }
+    committed
 }
 
 async fn flush_metadata_items(
@@ -669,19 +814,13 @@ async fn flush_metadata_items(
 ) -> usize {
     let ops: Vec<BatchOp> = items
         .iter()
-        .map(|item| BatchOp::update_metadata(item.full_path.clone(), item.mtime, item.mode))
+        .map(|item| {
+            BatchOp::update_metadata(item.full_path.clone(), item.mtime, item.mode).with_if_match(item.xet_hash.clone())
+        })
         .collect();
 
     match hub_client.batch_operations(&ops).await {
-        Ok(()) => {
-            let mut inode_table = inodes.write().expect("inodes poisoned");
-            for item in items {
-                if let Some(entry) = inode_table.get_mut(item.ino) {
-                    entry.committed_metadata(item.mtime, item.mode.map(Some));
-                }
-            }
-            items.len()
-        }
+        Ok(res) => apply_metadata_batch_result(items, &res, inodes, flush_errors),
         Err(e) if is_permanent_client_error(&e) => {
             if items.len() == 1 {
                 let item = &items[0];
@@ -691,6 +830,7 @@ async fn flush_metadata_items(
                 );
                 if let Some(entry) = inodes.write().expect("inodes poisoned").get_mut(item.ino) {
                     entry.clear_meta_dirty(item.mtime, item.mode);
+                    entry.last_revalidated = None;
                 }
                 return 0;
             }
@@ -698,11 +838,9 @@ async fn flush_metadata_items(
             let mut committed = 0;
             for (item, op) in items.iter().zip(ops) {
                 match hub_client.batch_operations(&[op]).await {
-                    Ok(()) => {
-                        if let Some(entry) = inodes.write().expect("inodes poisoned").get_mut(item.ino) {
-                            entry.committed_metadata(item.mtime, item.mode.map(Some));
-                        }
-                        committed += 1;
+                    Ok(item_res) => {
+                        committed +=
+                            apply_metadata_batch_result(std::slice::from_ref(item), &item_res, inodes, flush_errors);
                     }
                     Err(item_err) if is_permanent_client_error(&item_err) => {
                         warn!(
@@ -711,6 +849,7 @@ async fn flush_metadata_items(
                         );
                         if let Some(entry) = inodes.write().expect("inodes poisoned").get_mut(item.ino) {
                             entry.clear_meta_dirty(item.mtime, item.mode);
+                            entry.last_revalidated = None;
                         }
                     }
                     Err(item_err) => {

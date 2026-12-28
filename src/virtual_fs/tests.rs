@@ -256,7 +256,7 @@ fn unlink_clean_file_with_open_handle_is_posix() {
         let has_delete = logs
             .iter()
             .flatten()
-            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "clean.txt"));
+            .any(|op| matches!(op, BatchOp::DeleteFile { path, .. } if path == "clean.txt"));
         assert!(has_delete, "remote delete sent at unlink time");
         assert!(vfs.has_open_handles(ino), "open handle survives the unlink");
 
@@ -612,7 +612,11 @@ fn rename_dirty_file_pending_deletes() {
         {
             let inodes = vfs.inode_table.read().unwrap();
             let entry = inodes.get(ino).unwrap();
-            assert!(entry.pending_deletes.contains(&"old.txt".to_string()));
+            assert!(
+                entry
+                    .pending_deletes
+                    .contains(&("old.txt".to_string(), Some("hash1".to_string())))
+            );
             assert_eq!(entry.full_path.as_ref(), "new.txt");
         }
 
@@ -641,8 +645,9 @@ fn rename_dir_clean_descendants_batch() {
         vfs.rename(ROOT_INODE, "src", ROOT_INODE, "dst", false).await.unwrap();
 
         let logs = hub.take_batch_log();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].len(), 4); // 2 adds + 2 deletes
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].len(), 2); // 2 adds
+        assert_eq!(logs[1].len(), 2); // 2 deletes
 
         let inodes = vfs.inode_table.read().unwrap();
         assert!(inodes.get_by_path("dst/a.txt").is_some());
@@ -668,8 +673,9 @@ fn rename_clean_file() {
             .unwrap();
 
         let logs = hub.take_batch_log();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].len(), 2);
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].len(), 1); // add
+        assert_eq!(logs[1].len(), 1); // delete
 
         let inodes = vfs.inode_table.read().unwrap();
         let entry = inodes.get(ino).unwrap();
@@ -787,7 +793,7 @@ fn unlink_locally_created_file() {
         let has_delete = logs
             .iter()
             .flatten()
-            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "local.txt"));
+            .any(|op| matches!(op, BatchOp::DeleteFile { path, .. } if path == "local.txt"));
         assert!(has_delete, "expected DeleteFile for local.txt");
     });
 }
@@ -2028,7 +2034,9 @@ fn flush_batch_ordering_adds_before_deletes() {
         {
             let mut inodes = vfs.inode_table.write().unwrap();
             if let Some(entry) = inodes.get_mut(ino) {
-                entry.pending_deletes.push("old_path.txt".to_string());
+                entry
+                    .pending_deletes
+                    .push(("old_path.txt".to_string(), Some("h1".to_string())));
             }
         }
 
@@ -5447,9 +5455,9 @@ fn rename_clean_file_remote_and_local() {
             .await
             .unwrap();
 
-        // Phase 2 should have sent batch ops
+        // Phase 2 should have sent add batch then delete batch
         let logs = hub.take_batch_log();
-        assert_eq!(logs.len(), 1, "Phase 2 should have sent batch ops");
+        assert_eq!(logs.len(), 2, "Phase 2 should have sent add + delete batches");
 
         // Phase 3 should have applied locally
         let inodes = vfs.inode_table.read().unwrap();
@@ -6189,7 +6197,7 @@ fn flush_cancel_delete() {
 
     rt.block_on(async {
         let fm = vfs.flush_manager.as_ref().unwrap();
-        fm.enqueue_delete("old/path.txt".to_string());
+        fm.enqueue_delete("old/path.txt".to_string(), None);
         fm.cancel_delete("old/path.txt");
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -6198,7 +6206,7 @@ fn flush_cancel_delete() {
         let has_delete = logs
             .iter()
             .flatten()
-            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "old/path.txt"));
+            .any(|op| matches!(op, BatchOp::DeleteFile { path, .. } if path == "old/path.txt"));
         assert!(!has_delete, "cancelled delete should not appear in batch log");
     });
 }
@@ -6211,9 +6219,9 @@ fn flush_cancel_delete_prefix() {
 
     rt.block_on(async {
         let fm = vfs.flush_manager.as_ref().unwrap();
-        fm.enqueue_delete("dir/a.txt".to_string());
-        fm.enqueue_delete("dir/b.txt".to_string());
-        fm.enqueue_delete("other.txt".to_string());
+        fm.enqueue_delete("dir/a.txt".to_string(), None);
+        fm.enqueue_delete("dir/b.txt".to_string(), None);
+        fm.enqueue_delete("other.txt".to_string(), None);
         fm.cancel_delete_prefix("dir/");
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -6223,12 +6231,12 @@ fn flush_cancel_delete_prefix() {
 
         let has_dir_delete = all_ops
             .iter()
-            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path.starts_with("dir/")));
+            .any(|op| matches!(op, BatchOp::DeleteFile { path, .. } if path.starts_with("dir/")));
         assert!(!has_dir_delete, "dir/ deletes should have been cancelled");
 
         let has_other_delete = all_ops
             .iter()
-            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "other.txt"));
+            .any(|op| matches!(op, BatchOp::DeleteFile { path, .. } if path == "other.txt"));
         assert!(has_other_delete, "other.txt delete should still be sent");
     });
 }
@@ -6243,7 +6251,7 @@ fn flush_pending_deletes_requeue_on_failure() {
     rt.block_on(async {
         let fm = vfs.flush_manager.as_ref().unwrap();
         hub.fail_next_batch(1);
-        fm.enqueue_delete("retry/file.txt".to_string());
+        fm.enqueue_delete("retry/file.txt".to_string(), None);
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
         // First attempt errored — batch_log records nothing.
@@ -6252,14 +6260,14 @@ fn flush_pending_deletes_requeue_on_failure() {
 
         // Re-queued path is sitting in pending_deletes but no WakeDeletes was
         // sent; trigger a second cycle by enqueuing a dummy path.
-        fm.enqueue_delete("dummy_wake.txt".to_string());
+        fm.enqueue_delete("dummy_wake.txt".to_string(), None);
         tokio::time::sleep(Duration::from_millis(1500)).await;
 
         let logs = hub.take_batch_log();
         let has_retry = logs
             .iter()
             .flatten()
-            .any(|op| matches!(op, BatchOp::DeleteFile { path } if path == "retry/file.txt"));
+            .any(|op| matches!(op, BatchOp::DeleteFile { path, .. } if path == "retry/file.txt"));
         assert!(has_retry, "delete should succeed on retry after initial failure");
     });
 }
@@ -7413,12 +7421,12 @@ fn remote_delete_during_rename_keeps_the_moved_entries() {
         vfs.lookup(src.ino, "a.txt").await.unwrap();
         vfs.lookup(ROOT_INODE, "solo.txt").await.unwrap();
 
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        hub.set_batch_barrier(barrier.clone());
         for (old, new, old_file, new_file) in [
             ("src", "dst", "src/a.txt", "dst/a.txt"),
             ("solo.txt", "moved.txt", "solo.txt", "moved.txt"),
         ] {
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            hub.set_batch_barrier(barrier.clone());
             let renaming = {
                 let vfs = vfs.clone();
                 let (old, new) = (old.to_string(), new.to_string());
@@ -7433,6 +7441,7 @@ fn remote_delete_during_rename_keeps_the_moved_entries() {
                 &vfs.negative_cache,
                 &vfs.invalidator,
             );
+            hub.clear_batch_barrier();
             barrier.wait().await;
             renaming.await.unwrap().unwrap();
 
@@ -7522,6 +7531,7 @@ fn listing_during_rename_does_not_take_the_destination() {
             !vfs.inode_table.read().unwrap().is_children_loaded(ROOT_INODE),
             "a listing that skipped a rename destination must stay stale"
         );
+        hub.clear_batch_barrier();
         barrier.wait().await;
         renaming.await.unwrap().unwrap();
 
@@ -7565,6 +7575,7 @@ fn rename_in_flight_is_safe_from_updates_prunes_and_entries_without_hash() {
         let mut update = follow_change("a.txt", FollowOp::Update);
         update.xet_hash = Some("stale".to_string());
         VirtualFs::apply_follow_changes(&[update], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        hub.clear_batch_barrier();
         barrier.wait().await;
         renaming.await.unwrap().unwrap();
         {
@@ -7584,6 +7595,7 @@ fn rename_in_flight_is_safe_from_updates_prunes_and_entries_without_hash() {
         hub.add_file("d.txt", 20, Some("hd"), None);
         vfs.inode_table.write().unwrap().invalidate_children(ROOT_INODE);
         vfs.readdir(ROOT_INODE).await.unwrap();
+        hub.set_batch_barrier(barrier.clone());
         hub.fail_next_batch(1);
         let renaming = {
             let vfs = vfs.clone();
@@ -7592,6 +7604,7 @@ fn rename_in_flight_is_safe_from_updates_prunes_and_entries_without_hash() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         vfs.inode_table.write().unwrap().invalidate_children(ROOT_INODE);
         vfs.readdir(ROOT_INODE).await.unwrap();
+        hub.clear_batch_barrier();
         barrier.wait().await;
         assert!(renaming.await.unwrap().is_err());
         {
@@ -7604,6 +7617,7 @@ fn rename_in_flight_is_safe_from_updates_prunes_and_entries_without_hash() {
         }
 
         // A directory with a subdirectory and a file without a xet hash.
+        hub.set_batch_barrier(barrier.clone());
         let renaming = {
             let vfs = vfs.clone();
             tokio::spawn(async move { vfs.rename(ROOT_INODE, "src", ROOT_INODE, "dst", false).await })
@@ -7612,6 +7626,7 @@ fn rename_in_flight_is_safe_from_updates_prunes_and_entries_without_hash() {
         hub.remove_file("src/sub/nohash.txt");
         vfs.inode_table.write().unwrap().invalidate_children(sub.ino);
         vfs.readdir(sub.ino).await.unwrap();
+        hub.clear_batch_barrier();
         barrier.wait().await;
         renaming.await.unwrap().unwrap();
         let inodes = vfs.inode_table.read().unwrap();
@@ -7933,7 +7948,7 @@ fn reupload_and_rename_keep_stored_mode_and_mtime() {
         // Directory rename carries the child's stored mode and nanosecond mtime.
         vfs.rename(ROOT_INODE, "dir", ROOT_INODE, "moved", false).await.unwrap();
         let logs = hub.take_batch_log();
-        assert_eq!(logs.len(), 1);
+        assert_eq!(logs.len(), 2);
         assert!(
             matches!(
                 &logs[0][0],
@@ -8078,9 +8093,10 @@ fn setattr_clean_file_sends_update_metadata() {
                     mtime: None,
                     mtime_nanos: None,
                     mode: Some(0o100755),
-                } if path == "script.sh"
+                    if_match: Some(hash),
+                } if path == "script.sh" && hash == "h1"
             ),
-            "expected UpdateMetadata(mode), got {logs:?}"
+            "expected UpdateMetadata(mode, if_match=h1), got {logs:?}"
         );
 
         // utimens sends mtime + mtime_nanos only.
@@ -8099,9 +8115,10 @@ fn setattr_clean_file_sends_update_metadata() {
                     mtime: Some(ms),
                     mtime_nanos: Some(ns),
                     mode: None,
-                } if path == "script.sh" && sent_mtime(*ms, *ns) == t
+                    if_match: Some(hash),
+                } if path == "script.sh" && hash == "h1" && sent_mtime(*ms, *ns) == t
             ),
-            "expected UpdateMetadata(mtime), got {logs:?}"
+            "expected UpdateMetadata(mtime, if_match=h1), got {logs:?}"
         );
 
         // chown and atime stay local: no Hub call.
@@ -8205,8 +8222,8 @@ fn advanced_metadata_changes_on_clean_files_are_batched() {
     )));
     assert!(logs[0].iter().any(|op| matches!(
         op,
-        BatchOp::UpdateMetadata { path, mtime: Some(ms), mtime_nanos: Some(ns), mode: None }
-            if path == "b.txt" && sent_mtime(*ms, *ns) == t
+        BatchOp::UpdateMetadata { path, mtime: Some(ms), mtime_nanos: Some(ns), mode: None, if_match: Some(hash) }
+            if path == "b.txt" && hash == "h2" && sent_mtime(*ms, *ns) == t
     )));
     assert!(!vfs.inode_table.read().unwrap().get(ino_a).unwrap().meta_dirty());
     assert!(!vfs.inode_table.read().unwrap().get(ino_b).unwrap().meta_dirty());
@@ -8426,7 +8443,7 @@ fn rename_clean_meta_dirty_file_commits_metadata() {
     });
 
     let rename_logs = hub.take_batch_log();
-    assert_eq!(rename_logs.len(), 1);
+    assert_eq!(rename_logs.len(), 2);
     assert!(matches!(
         &rename_logs[0][0],
         BatchOp::AddFile {
@@ -8434,6 +8451,13 @@ fn rename_clean_meta_dirty_file_commits_metadata() {
             mode: Some(0o100755),
             ..
         } if path == "new.sh"
+    ));
+    assert!(matches!(
+        &rename_logs[1][0],
+        BatchOp::DeleteFile {
+            path,
+            if_match: Some(hash),
+        } if path == "old.sh" && hash == "h1"
     ));
 
     // Shutdown should not emit a redundant UpdateMetadata.
@@ -8673,4 +8697,430 @@ fn flush_batch_keeps_metadata_dirty_on_401() {
         ),
         "expected retried UpdateMetadata on shutdown, got {logs:?}"
     );
+}
+
+// ── Conditional batch writes & partial-failure handling ─────────────────
+
+fn batch_failure_result(failures: Vec<crate::hub_api::BatchFailure>) -> crate::hub_api::BatchResult {
+    crate::hub_api::BatchResult {
+        success: false,
+        processed: failures.len() as u64,
+        succeeded: 0,
+        failed: failures,
+    }
+}
+
+/// `link()` sends `ifNoneMatch: "*"`, returns `EEXIST` on `precondition_failed`,
+/// and invalidates `newparent` children so a subsequent lookup discovers the remote file.
+#[test]
+fn link_sends_if_none_match_and_returns_eexist_on_precondition_failed() {
+    let hub = MockHub::new();
+    hub.add_file("src.txt", 10, Some("h_src"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let src = vfs.lookup(ROOT_INODE, "src.txt").await.unwrap();
+        // Warm parent listing so we can verify invalidation on conflict.
+        vfs.readdir(ROOT_INODE).await.unwrap();
+        assert!(vfs.inode_table.read().unwrap().is_children_loaded(ROOT_INODE));
+
+        // Another mount concurrently created `dst.txt` remotely.
+        hub.add_file("dst.txt", 20, Some("h_remote"), None);
+        hub.fail_next_batch_with_result(batch_failure_result(vec![crate::hub_api::BatchFailure {
+            path: "dst.txt".to_string(),
+            error: "Precondition failed".to_string(),
+            code: Some("precondition_failed".to_string()),
+        }]));
+
+        let err = vfs.link(src.ino, ROOT_INODE, "dst.txt").await.unwrap_err();
+        assert_eq!(err, libc::EEXIST);
+
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::AddFile {
+                    path,
+                    xet_hash,
+                    if_none_match: Some(inm),
+                    if_match: None,
+                    ..
+                } if path == "dst.txt" && xet_hash == "h_src" && inm == "*"
+            ),
+            "link must send AddFile with ifNoneMatch=*, got {logs:?}"
+        );
+        assert!(
+            !vfs.inode_table.read().unwrap().is_children_loaded(ROOT_INODE),
+            "precondition_failed on link must invalidate parent children"
+        );
+        // Subsequent lookup sees the remote file.
+        let remote = vfs.lookup(ROOT_INODE, "dst.txt").await.unwrap();
+        assert_eq!(remote.size, 20);
+    });
+}
+
+/// `rename` with `no_replace: true` sends `ifNoneMatch: "*"` on the add batch
+/// and NEVER sends a delete batch if the add fails with `precondition_failed`.
+/// Normal rename splits adds and deletes, sends `ifMatch` on the delete, and
+/// succeeds if the delete returns `precondition_failed` (source replaced remotely).
+#[test]
+fn rename_splits_adds_and_deletes_with_preconditions() {
+    let hub = MockHub::new();
+    hub.add_file("a.txt", 10, Some("h_a"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let a = vfs.lookup(ROOT_INODE, "a.txt").await.unwrap();
+        vfs.readdir(ROOT_INODE).await.unwrap();
+
+        // 1. RENAME_NOREPLACE fails remotely with precondition_failed -> EEXIST,
+        //    no DeleteFile sent, source untouched, parent invalidated.
+        hub.fail_next_batch_with_result(batch_failure_result(vec![crate::hub_api::BatchFailure {
+            path: "b.txt".to_string(),
+            error: "Precondition failed".to_string(),
+            code: Some("precondition_failed".to_string()),
+        }]));
+        let err = vfs
+            .rename(ROOT_INODE, "a.txt", ROOT_INODE, "b.txt", true)
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::EEXIST);
+
+        let logs = hub.take_batch_log();
+        assert_eq!(logs.len(), 1, "must not send delete batch when add fails: {logs:?}");
+        assert!(
+            matches!(
+                &logs[0][0],
+                BatchOp::AddFile {
+                    path,
+                    if_none_match: Some(inm),
+                    ..
+                } if path == "b.txt" && inm == "*"
+            ),
+            "RENAME_NOREPLACE must send ifNoneMatch=*, got {logs:?}"
+        );
+        assert!(vfs.inode_table.read().unwrap().get_by_path("a.txt").is_some());
+        assert!(!vfs.inode_table.read().unwrap().is_children_loaded(ROOT_INODE));
+
+        // 2. Normal rename: add succeeds, delete carries ifMatch=h_a and returns
+        //    precondition_failed (another mount already replaced a.txt) -> rename succeeds.
+        hub.fail_next_batch_with_result(crate::hub_api::BatchResult::ok());
+        hub.fail_next_batch_with_result(batch_failure_result(vec![crate::hub_api::BatchFailure {
+            path: "a.txt".to_string(),
+            error: "Precondition failed".to_string(),
+            code: Some("precondition_failed".to_string()),
+        }]));
+        vfs.rename(ROOT_INODE, "a.txt", ROOT_INODE, "c.txt", false)
+            .await
+            .unwrap();
+
+        let logs = hub.take_batch_log();
+        assert_eq!(logs.len(), 2, "expected add batch then delete batch: {logs:?}");
+        assert!(matches!(
+            &logs[0][0],
+            BatchOp::AddFile {
+                path,
+                if_none_match: None,
+                if_match: None,
+                ..
+            } if path == "c.txt"
+        ));
+        assert!(matches!(
+            &logs[1][0],
+            BatchOp::DeleteFile {
+                path,
+                if_match: Some(hash),
+            } if path == "a.txt" && hash == "h_a"
+        ));
+        assert_eq!(
+            vfs.inode_table.read().unwrap().get(a.ino).unwrap().full_path.as_ref(),
+            "c.txt"
+        );
+    });
+}
+
+/// Advanced writes: HTTP 200 partial failure in `flush_batch` commits only the
+/// files that succeeded and leaves failed files dirty with recorded `flush_errors`.
+#[test]
+fn flush_batch_partial_200_failure_preserves_failed_file_dirty() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    let (ino_good, ino_bad) = rt.block_on(async {
+        let (good, fh1) = vfs.create(ROOT_INODE, "good.txt", 0o644, 0, 0, None).await.unwrap();
+        let (bad, fh2) = vfs.create(ROOT_INODE, "bad.txt", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, good.ino, fh1, 0, b"good data").await.unwrap();
+        write_blocking(&vfs, bad.ino, fh2, 0, b"bad data").await.unwrap();
+
+        hub.fail_next_batch_with_result(crate::hub_api::BatchResult {
+            success: false,
+            processed: 2,
+            succeeded: 1,
+            failed: vec![crate::hub_api::BatchFailure {
+                path: "bad.txt".to_string(),
+                error: "quota exceeded".to_string(),
+                code: Some("quota_exceeded".to_string()),
+            }],
+        });
+
+        vfs.release(fh1).await.unwrap();
+        vfs.release(fh2).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        {
+            let inodes = vfs.inode_table.read().unwrap();
+            assert!(
+                !inodes.get(good.ino).unwrap().is_dirty(),
+                "succeeded file must be committed clean"
+            );
+            assert!(
+                inodes.get(bad.ino).unwrap().is_dirty(),
+                "failed file must stay dirty (no silent data loss)"
+            );
+        }
+        let fm = vfs.flush_manager.as_ref().unwrap();
+        assert!(fm.check_error(good.ino).is_none());
+        assert!(
+            fm.check_error(bad.ino).is_some(),
+            "failed file must record a flush error"
+        );
+        (good.ino, bad.ino)
+    });
+
+    // Shutdown retries the still-dirty file and commits it cleanly.
+    vfs.shutdown();
+    assert!(!vfs.inode_table.read().unwrap().get(ino_good).unwrap().is_dirty());
+    assert!(!vfs.inode_table.read().unwrap().get(ino_bad).unwrap().is_dirty());
+}
+
+/// Advanced writes: `flush_metadata_items` sends `ifMatch` and handles a
+/// partial 200 `BatchResult` in one round-trip — clearing `meta_dirty` on
+/// `precondition_failed`/`not_found` while committing the sibling.
+#[test]
+fn flush_metadata_items_partial_200_clears_stale_and_commits_sibling() {
+    let hub = MockHub::new();
+    hub.add_file("stale.sh", 10, Some("h_stale"), None);
+    hub.add_file("gone.sh", 10, Some("h_gone"), None);
+    hub.add_file("good.sh", 10, Some("h_good"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let stale = vfs.lookup(ROOT_INODE, "stale.sh").await.unwrap();
+        let gone = vfs.lookup(ROOT_INODE, "gone.sh").await.unwrap();
+        let good = vfs.lookup(ROOT_INODE, "good.sh").await.unwrap();
+
+        hub.fail_next_batch_with_result(crate::hub_api::BatchResult {
+            success: false,
+            processed: 3,
+            succeeded: 1,
+            failed: vec![
+                crate::hub_api::BatchFailure {
+                    path: "stale.sh".to_string(),
+                    error: "Precondition failed".to_string(),
+                    code: Some("precondition_failed".to_string()),
+                },
+                crate::hub_api::BatchFailure {
+                    path: "gone.sh".to_string(),
+                    error: "File not found".to_string(),
+                    code: Some("not_found".to_string()),
+                },
+            ],
+        });
+
+        vfs.setattr(stale.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        vfs.setattr(gone.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        vfs.setattr(good.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let logs = hub.take_batch_log();
+        assert_eq!(logs.len(), 1, "should complete in a single round-trip: {logs:?}");
+        assert_eq!(logs[0].len(), 3);
+        for (expected_path, expected_hash) in [("stale.sh", "h_stale"), ("gone.sh", "h_gone"), ("good.sh", "h_good")] {
+            assert!(
+                logs[0].iter().any(|op| matches!(
+                    op,
+                    BatchOp::UpdateMetadata { path, if_match: Some(h), .. }
+                        if path == expected_path && h == expected_hash
+                )),
+                "missing UpdateMetadata with ifMatch for {expected_path} in {:?}",
+                logs[0]
+            );
+        }
+
+        let inodes = vfs.inode_table.read().unwrap();
+        assert!(!inodes.get(stale.ino).unwrap().meta_dirty());
+        assert!(!inodes.get(gone.ino).unwrap().meta_dirty());
+        assert!(!inodes.get(good.ino).unwrap().meta_dirty());
+        assert!(inodes.get(stale.ino).unwrap().last_revalidated.is_none());
+        assert!(inodes.get(gone.ino).unwrap().last_revalidated.is_none());
+    });
+    vfs.shutdown();
+    assert!(hub.take_batch_log().is_empty(), "no retries expected on shutdown");
+}
+
+/// Simple mode: `send_metadata` returns `ESTALE` on `precondition_failed` and
+/// `ENOENT` on `not_found`, rolling back the local change and clearing `last_revalidated`.
+#[test]
+fn simple_send_metadata_maps_precondition_failed_and_not_found() {
+    let hub = MockHub::new();
+    hub.add_file("a.sh", 10, Some("h1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let a = vfs.lookup(ROOT_INODE, "a.sh").await.unwrap();
+        assert_eq!(a.perm, 0o644);
+
+        hub.fail_next_batch_with_result(batch_failure_result(vec![crate::hub_api::BatchFailure {
+            path: "a.sh".to_string(),
+            error: "Precondition failed".to_string(),
+            code: Some("precondition_failed".to_string()),
+        }]));
+        let err = vfs
+            .setattr(a.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::ESTALE);
+        assert_eq!(vfs.getattr(a.ino).unwrap().perm, 0o644);
+        assert!(
+            vfs.inode_table
+                .read()
+                .unwrap()
+                .get(a.ino)
+                .unwrap()
+                .last_revalidated
+                .is_none()
+        );
+
+        hub.fail_next_batch_with_result(batch_failure_result(vec![crate::hub_api::BatchFailure {
+            path: "a.sh".to_string(),
+            error: "File not found".to_string(),
+            code: Some("not_found".to_string()),
+        }]));
+        let err = vfs
+            .setattr(a.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::ENOENT);
+        assert_eq!(vfs.getattr(a.ino).unwrap().perm, 0o644);
+    });
+}
+
+/// Advanced writes: `flush_pending_deletes` sends `ifMatch` and drops
+/// `precondition_failed` / `not_found` deletes instead of re-queueing forever.
+#[test]
+fn flush_pending_deletes_sends_if_match_and_drops_precondition_failed() {
+    let hub = MockHub::new();
+    hub.add_file("replaced.txt", 10, Some("h_old"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let _ = vfs.lookup(ROOT_INODE, "replaced.txt").await.unwrap();
+
+        hub.fail_next_batch_with_result(batch_failure_result(vec![crate::hub_api::BatchFailure {
+            path: "replaced.txt".to_string(),
+            error: "Precondition failed".to_string(),
+            code: Some("precondition_failed".to_string()),
+        }]));
+
+        vfs.unlink(ROOT_INODE, "replaced.txt").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let logs = hub.take_batch_log();
+        assert_eq!(logs.len(), 1);
+        assert!(
+            matches!(
+                &logs[0][0],
+                BatchOp::DeleteFile {
+                    path,
+                    if_match: Some(hash),
+                } if path == "replaced.txt" && hash == "h_old"
+            ),
+            "expected DeleteFile with ifMatch=h_old, got {logs:?}"
+        );
+
+        // Trigger another delete cycle to prove `replaced.txt` was dropped, not re-queued.
+        let fm = vfs.flush_manager.as_ref().unwrap();
+        fm.enqueue_delete("other.txt".to_string(), Some("h_other".to_string()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let logs = hub.take_batch_log();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].len(), 1, "replaced.txt must not have been re-queued: {logs:?}");
+        assert!(matches!(
+            &logs[0][0],
+            BatchOp::DeleteFile {
+                path,
+                if_match: Some(hash),
+            } if path == "other.txt" && hash == "h_other"
+        ));
+    });
+    vfs.shutdown();
+}
+
+/// Advanced writes: a `precondition_failed` on a deferred `pending_deletes`
+/// `DeleteFile` does not fail the accompanying `AddFile` commit.
+#[test]
+fn flush_batch_ignores_precondition_failed_on_pending_delete() {
+    let hub = MockHub::new();
+    hub.add_file("old.txt", 10, Some("h_old"), None);
+    let xet = MockXet::new();
+    xet.add_file("h_old", b"0123456789");
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    let ino = rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "old.txt").await.unwrap();
+        let fh = vfs.open(attr.ino, true, false, Some(1)).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"updated").await.unwrap();
+        vfs.rename(ROOT_INODE, "old.txt", ROOT_INODE, "new.txt", false)
+            .await
+            .unwrap();
+
+        // AddFile for new.txt succeeds, DeleteFile for old.txt gets precondition_failed.
+        hub.fail_next_batch_with_result(crate::hub_api::BatchResult {
+            success: false,
+            processed: 2,
+            succeeded: 1,
+            failed: vec![crate::hub_api::BatchFailure {
+                path: "old.txt".to_string(),
+                error: "Precondition failed".to_string(),
+                code: Some("precondition_failed".to_string()),
+            }],
+        });
+
+        vfs.release(fh).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let logs = hub.take_batch_log();
+        assert_eq!(logs.len(), 1);
+        assert!(matches!(
+            &logs[0][0],
+            BatchOp::AddFile { path, if_match: None, if_none_match: None, .. } if path == "new.txt"
+        ));
+        assert!(matches!(
+            &logs[0][1],
+            BatchOp::DeleteFile { path, if_match: Some(h) } if path == "old.txt" && h == "h_old"
+        ));
+
+        let inodes = vfs.inode_table.read().unwrap();
+        let entry = inodes.get(attr.ino).unwrap();
+        assert!(!entry.is_dirty(), "new.txt AddFile succeeded and must be committed");
+        assert!(entry.pending_deletes.is_empty());
+        assert!(vfs.flush_manager.as_ref().unwrap().check_error(attr.ino).is_none());
+        attr.ino
+    });
+    vfs.shutdown();
+    assert!(!vfs.inode_table.read().unwrap().get(ino).unwrap().is_dirty());
 }

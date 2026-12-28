@@ -71,7 +71,7 @@ pub(crate) fn strict_descendant_rel<'a>(path: &'a str, prefix: &str) -> Option<&
 pub trait HubOps: Send + Sync {
     async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>>;
     async fn head_file(&self, path: &str) -> Result<Option<HeadFileInfo>>;
-    async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()>;
+    async fn batch_operations(&self, ops: &[BatchOp]) -> Result<BatchResult>;
     async fn download_file_http(&self, path: &str, dest: &Path) -> Result<()>;
     fn default_mtime(&self) -> SystemTime;
     fn source(&self) -> &SourceKind;
@@ -210,6 +210,12 @@ pub enum BatchOp {
         /// POSIX `st_mode` (permission bits plus file type).
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
+        /// Only succeed if the existing remote file matches this xetHash.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        if_match: Option<String>,
+        /// Only succeed if no file currently exists at `path` (e.g. `"*"`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        if_none_match: Option<String>,
     },
     /// Changes only the given fields of an existing file (content untouched).
     #[serde(rename_all = "camelCase")]
@@ -221,9 +227,17 @@ pub enum BatchOp {
         mtime_nanos: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
+        /// Only succeed if the existing remote file matches this xetHash.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        if_match: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
-    DeleteFile { path: String },
+    DeleteFile {
+        path: String,
+        /// Only succeed if the existing remote file matches this xetHash.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        if_match: Option<String>,
+    },
 }
 
 /// Split a timestamp into the batch API's `(mtime ms, mtimeNanos)` pair.
@@ -242,6 +256,8 @@ impl BatchOp {
             mtime_nanos,
             content_type: None,
             mode,
+            if_match: None,
+            if_none_match: None,
         }
     }
 
@@ -252,12 +268,100 @@ impl BatchOp {
             mtime: mtime.map(|(ms, _)| ms),
             mtime_nanos: mtime.map(|(_, ns)| ns),
             mode,
+            if_match: None,
         }
+    }
+
+    pub fn delete_file(path: String, if_match: Option<String>) -> Self {
+        Self::DeleteFile { path, if_match }
+    }
+
+    pub fn with_if_match(mut self, xet_hash: impl Into<String>) -> Self {
+        let h = Some(xet_hash.into());
+        match &mut self {
+            Self::AddFile { if_match, .. }
+            | Self::UpdateMetadata { if_match, .. }
+            | Self::DeleteFile { if_match, .. } => *if_match = h,
+        }
+        self
+    }
+
+    pub fn with_if_none_match(mut self, value: impl Into<String>) -> Self {
+        if let Self::AddFile { if_none_match, .. } = &mut self {
+            *if_none_match = Some(value.into());
+        }
+        self
     }
 
     fn path_mut(&mut self) -> &mut String {
         match self {
-            Self::AddFile { path, .. } | Self::UpdateMetadata { path, .. } | Self::DeleteFile { path } => path,
+            Self::AddFile { path, .. } | Self::UpdateMetadata { path, .. } | Self::DeleteFile { path, .. } => path,
+        }
+    }
+}
+
+/// Response body returned by `POST /api/buckets/{id}/batch` (HTTP 200, 412, 422).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchResult {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub processed: u64,
+    #[serde(default)]
+    pub succeeded: u64,
+    #[serde(default)]
+    pub failed: Vec<BatchFailure>,
+}
+
+impl BatchResult {
+    /// An empty successful batch result (all ops succeeded).
+    pub fn ok() -> Self {
+        Self {
+            success: true,
+            processed: 0,
+            succeeded: 0,
+            failed: Vec::new(),
+        }
+    }
+
+    /// True when no individual operation in the batch failed.
+    pub fn is_ok(&self) -> bool {
+        self.failed.is_empty()
+    }
+
+    /// Look up the failure entry for a given mount-relative path, if any.
+    pub fn failure_for(&self, path: &str) -> Option<&BatchFailure> {
+        self.failed.iter().find(|f| f.path == path)
+    }
+}
+
+/// Per-operation failure inside a [`BatchResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchFailure {
+    pub path: String,
+    pub error: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+impl BatchFailure {
+    pub fn is_precondition_failed(&self) -> bool {
+        self.code.as_deref() == Some("precondition_failed") || self.error == "Precondition failed"
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.code.as_deref() == Some("not_found") || self.error == "File not found"
+    }
+}
+
+impl std::fmt::Display for BatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(code) = &self.code {
+            write!(f, "{} ({})", self.error, code)
+        } else {
+            f.write_str(&self.error)
         }
     }
 }
@@ -505,12 +609,23 @@ async fn send_with_retry(
     context: &str,
     accept_redirects: bool,
 ) -> Result<reqwest::Response> {
+    send_with_retry_accept(build_request, context, |status| {
+        status.is_success() || (accept_redirects && status.is_redirection())
+    })
+    .await
+}
+
+async fn send_with_retry_accept(
+    build_request: impl Fn() -> reqwest::RequestBuilder,
+    context: &str,
+    accept: impl Fn(reqwest::StatusCode) -> bool,
+) -> Result<reqwest::Response> {
     const MAX_RETRIES: u32 = 2;
     let mut attempt = 0;
     loop {
         attempt += 1;
         match build_request().send().await {
-            Ok(resp) if resp.status().is_success() || (accept_redirects && resp.status().is_redirection()) => {
+            Ok(resp) if accept(resp.status()) => {
                 return Ok(resp);
             }
             Ok(resp) => {
@@ -1114,8 +1229,14 @@ impl HubApiClient {
         Ok(info)
     }
 
-    /// Execute batch operations (add/delete files) on the bucket.
-    pub async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()> {
+    /// Execute batch operations (add/update/delete files) on the bucket.
+    ///
+    /// Parses per-operation failures from HTTP 200 (partial failure), 412 (all
+    /// ops failed preconditions), and 422 (all ops failed) JSON bodies into
+    /// [`BatchResult`] with `path_prefix` stripped from each failure path.
+    /// Non-`BatchResult` 412/422 responses and all other HTTP/transport errors
+    /// are returned as `Err`.
+    pub async fn batch_operations(&self, ops: &[BatchOp]) -> Result<BatchResult> {
         let bucket_id = match &self.source {
             SourceKind::Bucket { bucket_id } => bucket_id,
             SourceKind::Repo { .. } => {
@@ -1139,18 +1260,62 @@ impl HubApiClient {
         }
 
         let body = bytes::Bytes::from(body);
-        send_with_retry(
+        let resp = send_with_retry_accept(
             || {
                 self.auth(self.client.post(&url))
                     .header("content-type", "application/x-ndjson")
                     .body(body.clone())
             },
             "batch operation",
-            false,
+            |status| status.is_success() || matches!(status.as_u16(), 412 | 422),
         )
         .await?;
 
-        Ok(())
+        let status = resp.status();
+        let resp_body = resp.text().await.unwrap_or_default();
+        self.parse_batch_response(status, &resp_body)
+    }
+
+    fn parse_batch_response(&self, status: reqwest::StatusCode, body: &str) -> Result<BatchResult> {
+        let strip_failures = |res: &mut BatchResult| {
+            for failure in &mut res.failed {
+                if let Some(stripped) = self.strip_path_prefix(&failure.path) {
+                    failure.path = stripped.to_string();
+                }
+            }
+        };
+
+        if status.is_success() {
+            if body.trim().is_empty() {
+                return Ok(BatchResult::ok());
+            }
+            return match serde_json::from_str::<BatchResult>(body) {
+                Ok(mut res) => {
+                    strip_failures(&mut res);
+                    Ok(res)
+                }
+                Err(err) => {
+                    debug!("batch_operations: ignoring non-JSON 2xx body ({err})");
+                    Ok(BatchResult::ok())
+                }
+            };
+        }
+
+        // 412 / 422: accept as BatchResult only when the body contains per-item
+        // failures; generic validation/error responses stay Err(Error::Hub).
+        if let Ok(mut res) = serde_json::from_str::<BatchResult>(body)
+            && !res.failed.is_empty()
+        {
+            strip_failures(&mut res);
+            return Ok(res);
+        }
+
+        let code = status.as_u16();
+        Err(Error::Hub {
+            message: format!("batch operation: {code} {body}"),
+            status: Some(code),
+            retry_after: None,
+        })
     }
 
     /// Download a file via HTTP GET on the resolve endpoint and write it to `dest`.
@@ -1274,7 +1439,7 @@ impl HubOps for HubApiClient {
     async fn head_file(&self, path: &str) -> Result<Option<HeadFileInfo>> {
         self.head_file(path).await
     }
-    async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()> {
+    async fn batch_operations(&self, ops: &[BatchOp]) -> Result<BatchResult> {
         self.batch_operations(ops).await
     }
     async fn download_file_http(&self, path: &str, dest: &Path) -> Result<()> {
@@ -1376,6 +1541,8 @@ mod tests {
             mtime_nanos: 0,
             content_type: Some("application/octet-stream".to_string()),
             mode: None,
+            if_match: None,
+            if_none_match: None,
         };
 
         let json = serde_json::to_string(&op).unwrap();
@@ -1387,12 +1554,15 @@ mod tests {
         assert_eq!(parsed["xetHash"], "abc123def456");
         assert_eq!(parsed["mtime"], 1700000000000u64);
         assert_eq!(parsed["contentType"], "application/octet-stream");
+        assert!(parsed.get("ifMatch").is_none());
+        assert!(parsed.get("ifNoneMatch").is_none());
     }
 
     #[test]
     fn test_batch_op_delete_file_serialization() {
         let op = BatchOp::DeleteFile {
             path: "old/file.txt".to_string(),
+            if_match: None,
         };
 
         let json = serde_json::to_string(&op).unwrap();
@@ -1401,9 +1571,10 @@ mod tests {
         assert_eq!(parsed["type"], "deleteFile");
         assert_eq!(parsed["path"], "old/file.txt");
 
-        // Should not contain addFile-specific fields
+        // Should not contain addFile-specific fields or absent preconditions
         assert!(parsed.get("xetHash").is_none());
         assert!(parsed.get("mtime").is_none());
+        assert!(parsed.get("ifMatch").is_none());
     }
 
     #[test]
@@ -1415,6 +1586,8 @@ mod tests {
             mtime_nanos: 0,
             content_type: None,
             mode: None,
+            if_match: None,
+            if_none_match: None,
         };
 
         let json = serde_json::to_string(&op).unwrap();
@@ -1431,6 +1604,65 @@ mod tests {
         assert_eq!(parsed["path"], "readme.txt");
         assert_eq!(parsed["xetHash"], "hash999");
         assert_eq!(parsed["mtime"], 1234567890000u64);
+    }
+
+    #[test]
+    fn test_batch_op_conditional_preconditions_serialization() {
+        let add_if_none =
+            BatchOp::add_file("a.txt".to_string(), "h1".to_string(), UNIX_EPOCH, None).with_if_none_match("*");
+        let parsed = serde_json::to_value(&add_if_none).unwrap();
+        assert_eq!(parsed["type"], "addFile");
+        assert_eq!(parsed["ifNoneMatch"], "*");
+        assert!(parsed.get("ifMatch").is_none());
+
+        let add_if_match =
+            BatchOp::add_file("a.txt".to_string(), "h2".to_string(), UNIX_EPOCH, None).with_if_match("h1");
+        let parsed = serde_json::to_value(&add_if_match).unwrap();
+        assert_eq!(parsed["ifMatch"], "h1");
+        assert!(parsed.get("ifNoneMatch").is_none());
+
+        let update = BatchOp::update_metadata("a.sh".to_string(), None, Some(0o100755)).with_if_match("h1");
+        let parsed = serde_json::to_value(&update).unwrap();
+        assert_eq!(parsed["type"], "updateMetadata");
+        assert_eq!(parsed["ifMatch"], "h1");
+
+        let del = BatchOp::delete_file("old.txt".to_string(), Some("h1".to_string()));
+        let parsed = serde_json::to_value(&del).unwrap();
+        assert_eq!(parsed["type"], "deleteFile");
+        assert_eq!(parsed["ifMatch"], "h1");
+    }
+
+    #[test]
+    fn test_batch_failure_helpers() {
+        let by_code = BatchFailure {
+            path: "a".to_string(),
+            error: "mismatch".to_string(),
+            code: Some("precondition_failed".to_string()),
+        };
+        assert!(by_code.is_precondition_failed());
+        assert!(!by_code.is_not_found());
+
+        let by_msg = BatchFailure {
+            path: "a".to_string(),
+            error: "Precondition failed".to_string(),
+            code: None,
+        };
+        assert!(by_msg.is_precondition_failed());
+
+        let nf_code = BatchFailure {
+            path: "b".to_string(),
+            error: "gone".to_string(),
+            code: Some("not_found".to_string()),
+        };
+        assert!(nf_code.is_not_found());
+        assert!(!nf_code.is_precondition_failed());
+
+        let nf_msg = BatchFailure {
+            path: "b".to_string(),
+            error: "File not found".to_string(),
+            code: None,
+        };
+        assert!(nf_msg.is_not_found());
     }
 
     #[test]
@@ -2084,5 +2316,74 @@ mod tests {
         let client = Client::new();
         let result = probe_repo(&client, &url, "user/thing", None, &None).await;
         assert_eq!(result, None);
+    }
+
+    // ── batch_operations response parsing tests ──────────────────────
+
+    async fn batch_with_response(prefix: &str, status: &str, body: &str) -> Result<BatchResult> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            stream.write_all(response.as_bytes()).await.ok();
+            stream.shutdown().await.ok();
+        });
+
+        let mut client = make_test_client(prefix, None);
+        client.endpoint = format!("http://{addr}");
+        client
+            .batch_operations(&[BatchOp::delete_file("a.txt".to_string(), Some("h1".to_string()))])
+            .await
+    }
+
+    #[tokio::test]
+    async fn batch_operations_parses_200_empty_and_partial_failure() {
+        // Empty 200 body succeeds leniently (older Hub / simple mock).
+        let res = batch_with_response("", "200 OK", "").await.unwrap();
+        assert!(res.is_ok());
+
+        // Partial 200 failure returns Ok(BatchResult) with failed items.
+        let body = r#"{"success":false,"processed":2,"succeeded":1,"failed":[{"path":"b.txt","error":"Precondition failed","code":"precondition_failed"}]}"#;
+        let res = batch_with_response("", "200 OK", body).await.unwrap();
+        assert!(!res.is_ok());
+        assert_eq!(res.processed, 2);
+        assert_eq!(res.succeeded, 1);
+        assert_eq!(res.failed.len(), 1);
+        assert_eq!(res.failed[0].path, "b.txt");
+        assert!(res.failed[0].is_precondition_failed());
+    }
+
+    #[tokio::test]
+    async fn batch_operations_parses_412_and_422_and_strips_prefix() {
+        let body_412 = r#"{"success":false,"processed":1,"succeeded":0,"failed":[{"path":"sub/dir/a.txt","error":"Precondition failed","code":"precondition_failed"}]}"#;
+        let res = batch_with_response("sub/dir", "412 Precondition Failed", body_412)
+            .await
+            .unwrap();
+        assert!(!res.is_ok());
+        assert_eq!(res.failed.len(), 1);
+        assert_eq!(res.failed[0].path, "a.txt");
+        assert!(res.failed[0].is_precondition_failed());
+
+        let body_422 = r#"{"success":false,"processed":1,"succeeded":0,"failed":[{"path":"sub/dir/a.txt","error":"File not found","code":"not_found"}]}"#;
+        let res = batch_with_response("sub/dir", "422 Unprocessable Entity", body_422)
+            .await
+            .unwrap();
+        assert!(!res.is_ok());
+        assert_eq!(res.failed[0].path, "a.txt");
+        assert!(res.failed[0].is_not_found());
+
+        // Generic 422 (no failed array) must still surface as Err(Error::Hub).
+        let err = batch_with_response("", "422 Unprocessable Entity", r#"{"error":"Invalid NDJSON"}"#)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(422));
     }
 }
