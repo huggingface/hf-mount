@@ -515,6 +515,7 @@ impl VirtualFs {
                 e.mode = entry.mode;
                 if kind == InodeKind::File {
                     e.mark_mode_stored();
+                    e.mtime_stored = true;
                 }
                 e.xet_hash = None;
                 if !e.is_dirty() {
@@ -855,9 +856,12 @@ impl VirtualFs {
         let mut to_invalidate: Vec<(u64, InvalKind)> = Vec::new();
         match remote {
             None => {
-                // File deleted remotely → remove from inode table
-                info!("Remote deletion detected via HEAD: {}", full_path);
+                // File deleted remotely → remove from inode table unless held locally.
                 let mut inodes = self.inode_table.write().expect("inodes poisoned");
+                if inodes.get(ino).is_some_and(|e| inodes.is_held_locally(e)) {
+                    return;
+                }
+                info!("Remote deletion detected via HEAD: {}", full_path);
                 if let Some(entry) = inodes.get(ino) {
                     let parent = entry.parent;
                     // A full page drop on an inode with an in-flight read deadlocks
@@ -927,7 +931,8 @@ impl VirtualFs {
                         .filter(|&mtime| secs(mtime) != secs(entry.mtime));
                     let remote_mode = inode::normalize_stored_mode(head_info.mode);
                     let mode_changed = entry.stored_mode() != remote_mode;
-                    if (mode_changed || remote_mtime.is_some()) && !entry.is_dirty() {
+                    if (mode_changed || remote_mtime.is_some()) && !entry.is_dirty() && entry.accepts_remote_metadata()
+                    {
                         if mode_changed {
                             entry.set_stored_mode(head_info.mode);
                         }
@@ -1090,8 +1095,12 @@ impl VirtualFs {
                     if let Some(oid) = entry.oid {
                         e.etag = Some(oid);
                     }
-                    if e.kind == InodeKind::File && !held {
+                    // Also refreshes the mode and mtime of a file cached
+                    // already, unless a local change is pending or was just
+                    // committed (the listing may predate it).
+                    if e.kind == InodeKind::File && !held && e.accepts_remote_metadata() {
                         e.set_stored_mode(entry.mode);
+                        e.mtime_stored = stored_mtime.is_some();
                         if let Some(mtime) = stored_mtime {
                             e.mtime = mtime;
                         }
@@ -2128,6 +2137,8 @@ impl VirtualFs {
                 // POSIX: O_TRUNC must update mtime and ctime
                 let now = SystemTime::now();
                 entry.mtime = now;
+                entry.mtime_stored = true;
+                entry.mtime_dirty = true;
                 entry.ctime = now;
             }
         }
@@ -2160,6 +2171,9 @@ impl VirtualFs {
                     xet_hash: entry.xet_hash.clone(),
                     size: entry.size,
                     mtime: entry.mtime,
+                    mtime_stored: entry.mtime_stored,
+                    mode: entry.mode,
+                    stored_file_type: entry.stored_file_type,
                     pending_deletes: entry.pending_deletes.clone(),
                     existed_before: true,
                 }
@@ -2188,6 +2202,8 @@ impl VirtualFs {
                 entry.set_dirty();
                 entry.size = 0;
                 entry.mtime = SystemTime::now();
+                entry.mtime_stored = true;
+                entry.mtime_dirty = true;
                 entry.xet_hash = None;
                 channel
                     .dirty_generation_at_open
@@ -2430,6 +2446,8 @@ impl VirtualFs {
                             entry.size = new_end;
                         }
                         entry.mtime = SystemTime::now();
+                        entry.mtime_stored = true;
+                        entry.mtime_dirty = true;
                         entry.set_dirty();
                     }
                     inodes.touch(handle_ino);
@@ -2495,6 +2513,8 @@ impl VirtualFs {
                 if let Some(entry) = inodes.get_mut(handle_ino) {
                     entry.size = new_size;
                     entry.mtime = SystemTime::now();
+                    entry.mtime_stored = true;
+                    entry.mtime_dirty = true;
                 }
 
                 Ok(len as u32)
@@ -2752,6 +2772,11 @@ impl VirtualFs {
             entry.xet_hash = snapshot.xet_hash.clone();
             entry.size = snapshot.size;
             entry.mtime = snapshot.mtime;
+            entry.mtime_stored = snapshot.mtime_stored;
+            entry.mode = snapshot.mode;
+            entry.stored_file_type = snapshot.stored_file_type;
+            entry.mode_dirty = false;
+            entry.mtime_dirty = false;
             entry.pending_deletes = snapshot.pending_deletes.clone();
             entry.dirty_generation = 0;
             info!(
@@ -2856,13 +2881,16 @@ impl VirtualFs {
             return Err(e.to_errno());
         }
 
-        let mut inodes = self.inode_table.write().expect("inodes poisoned");
-        if let Some(entry) = inodes.get_mut(ino) {
-            entry.apply_commit(
-                file_info.hash(),
-                file_info.file_size().expect("upload returned XetFileInfo without size"),
-                channel.dirty_generation_at_open.load(Ordering::Relaxed),
-            );
+        {
+            let mut inodes = self.inode_table.write().expect("inodes poisoned");
+            if let Some(entry) = inodes.get_mut(ino) {
+                entry.apply_commit(
+                    file_info.hash(),
+                    file_info.file_size().expect("upload returned XetFileInfo without size"),
+                    channel.dirty_generation_at_open.load(Ordering::Relaxed),
+                );
+                entry.committed_metadata(Some(mtime), Some(mode));
+            }
         }
 
         info!(
@@ -2931,6 +2959,7 @@ impl VirtualFs {
             let dirty_gen = if let Some(entry) = inodes.get_mut(ino) {
                 // The create mode is the file's own: persisted on upload.
                 entry.mark_mode_stored();
+                entry.mtime_stored = true;
                 entry.set_dirty();
                 entry.dirty_generation
             } else {
@@ -2983,6 +3012,9 @@ impl VirtualFs {
                 xet_hash: None,
                 size: 0,
                 mtime: now,
+                mtime_stored: true,
+                mode,
+                stored_file_type: inode::S_IFREG,
                 pending_deletes: Vec::new(),
                 existed_before: false,
             };
@@ -3327,6 +3359,7 @@ impl VirtualFs {
         );
         if let Some(entry) = inodes.get_mut(new_ino) {
             entry.set_stored_mode(source.stored_mode);
+            entry.mtime_stored = true;
         }
         inodes.touch_parent(newparent, now);
         inodes.touch(new_ino);
@@ -3916,6 +3949,15 @@ impl VirtualFs {
             error!("Failed to rename {} -> {}: {}", info.old_path, info.new_full_path, e);
             return Err(e.to_errno());
         }
+        {
+            let mut inodes = self.inode_table.write().expect("inodes poisoned");
+            for file in &info.remote_files {
+                if let Some(entry) = inodes.get_mut(file.ino) {
+                    entry.mtime_stored = true;
+                    entry.committed_metadata(Some(file.mtime), Some(file.mode));
+                }
+            }
+        }
         debug!("rename_remote: success");
         Ok(true)
     }
@@ -4149,6 +4191,8 @@ impl VirtualFs {
                 if let Some(entry) = inodes.get_mut(ino) {
                     entry.size = new_size;
                     entry.mtime = SystemTime::now();
+                    entry.mtime_stored = true;
+                    entry.mtime_dirty = true;
                     entry.ctime = entry.mtime;
                     entry.set_dirty();
                     if new_size == 0 {
@@ -4189,8 +4233,23 @@ impl VirtualFs {
                 }
             }
 
-            let mut inodes = self.inode_table.write().expect("inodes poisoned");
-            if let Some(entry) = inodes.get_mut(ino) {
+            // In simple mode, serialize metadata commits with streaming_commit,
+            // open_streaming_write, unlink, and concurrent setattr calls on
+            // the same inode. This prevents out-of-order HTTP arrivals,
+            // rollback races, and chmod-during-commit loss.
+            let _commit_guard =
+                if self.flush_manager.is_none() && !self.overlay() && (mode.is_some() || mtime.is_some()) {
+                    Some(self.staging.lock(ino).lock_owned().await)
+                } else {
+                    None
+                };
+
+            let update = {
+                let mut inodes = self.inode_table.write().expect("inodes poisoned");
+                let entry = inodes.get_mut(ino).ok_or(libc::ENOENT)?;
+                let mode_changed = mode.is_some_and(|m| entry.stored_perm().map(|p| p & 0o777) != Some(m & 0o777));
+                let mtime_changed = mtime.is_some_and(|m| !entry.mtime_stored || entry.mtime != m);
+                let previous = (entry.mode, entry.stored_file_type, entry.mtime, entry.mtime_stored);
                 if let Some(m) = mode {
                     entry.mode = m;
                     if entry.kind == InodeKind::File {
@@ -4208,9 +4267,31 @@ impl VirtualFs {
                 }
                 if let Some(m) = mtime {
                     entry.mtime = m;
+                    entry.mtime_stored = true;
                 }
                 entry.ctime = SystemTime::now();
+                (self.persist_metadata(entry, mode_changed, mtime_changed), previous)
+            };
+            let send_result = match update {
+                (
+                    Some(MetadataUpdate::Commit {
+                        path,
+                        mtime: sent_mtime,
+                        mode: sent_mode,
+                    }),
+                    previous,
+                ) => self.send_metadata(ino, path, sent_mtime, sent_mode, previous).await,
+                (Some(MetadataUpdate::Flush), _) => {
+                    self.schedule_flush(ino);
+                    Ok(())
+                }
+                (None, _) => Ok(()),
+            };
+            if _commit_guard.is_some() {
+                drop(_commit_guard);
+                self.staging.forget_lock_if_unused(ino);
             }
+            send_result?;
         }
 
         let inodes = self.inode_table.read().expect("inodes poisoned");
@@ -4218,6 +4299,85 @@ impl VirtualFs {
             Some(entry) => Ok(self.make_vfs_attr(entry)),
             None => Err(libc::ENOENT),
         }
+    }
+
+    /// Decide how a local chmod / mtime change reaches the Hub (owner and
+    /// atime stay local: the Hub stores neither; directories have no stored
+    /// metadata; symlinks stay in-memory until persisted symlink support lands).
+    /// Called under the inode write lock, after the change.
+    fn persist_metadata(
+        &self,
+        entry: &mut InodeEntry,
+        mode_changed: bool,
+        mtime_changed: bool,
+    ) -> Option<MetadataUpdate> {
+        if !(mode_changed || mtime_changed)
+            || entry.kind != InodeKind::File
+            || self.overlay()
+            || (!entry.is_dirty() && entry.xet_hash.is_none())
+        {
+            return None;
+        }
+        entry.mode_dirty |= mode_changed;
+        entry.mtime_dirty |= mtime_changed;
+        if self.flush_manager.is_some() {
+            // For an actively open dirty file, wait for release()/fsync() so
+            // chmod/utimens doesn't prematurely publish partial writes. Clean
+            // files and closed dirty files flush in the next batch.
+            if entry.is_dirty() && entry.eviction.open_handles.load(Ordering::Relaxed) > 0 {
+                return None;
+            }
+            return Some(MetadataUpdate::Flush);
+        }
+        if entry.is_dirty() {
+            // The streaming writer sends it with its commit (serialized by
+            // `staging.lock(ino)`).
+            return None;
+        }
+        let mtime = entry.mtime_dirty.then_some(entry.mtime);
+        let mode = entry.mode_dirty.then(|| entry.stored_mode()).flatten();
+        if mtime.is_none() && mode.is_none() {
+            return None;
+        }
+        Some(MetadataUpdate::Commit {
+            path: entry.full_path.to_string(),
+            mtime,
+            mode,
+        })
+    }
+
+    /// Send a clean entry's pending mode and/or mtime as `updateMetadata`.
+    /// Called under the per-inode `staging.lock(ino)`, so commit/rollback is
+    /// serialized with other metadata mutations and streaming commits.
+    async fn send_metadata(
+        &self,
+        ino: u64,
+        path: String,
+        mtime: Option<SystemTime>,
+        mode: Option<u32>,
+        previous: (u16, u32, SystemTime, bool),
+    ) -> VirtualFsResult<()> {
+        let result = self
+            .hub_client
+            .batch_operations(&[BatchOp::update_metadata(path.clone(), mtime, mode)])
+            .await;
+        if let Some(entry) = self.inode_table.write().expect("inodes poisoned").get_mut(ino) {
+            if result.is_ok() {
+                entry.committed_metadata(mtime, mode.map(Some));
+            } else {
+                // Roll back atomically under the same write lock so we never
+                // report a mode/mtime the Hub rejected.
+                entry.clear_meta_dirty(mtime, mode);
+                entry.mode = previous.0;
+                entry.stored_file_type = previous.1;
+                entry.mtime = previous.2;
+                entry.mtime_stored = previous.3;
+            }
+        }
+        result.map_err(|e| {
+            error!("Metadata update of {} failed: {}", path, e);
+            e.to_errno()
+        })
     }
 
     /// Read a file inode's fields into a `FileEntry` snapshot.
@@ -4278,6 +4438,7 @@ struct RenameInfo {
 
 /// A clean, committed file as stored on the Hub.
 struct RemoteFile {
+    ino: u64,
     path: String,
     xet_hash: String,
     mtime: SystemTime,
@@ -4290,6 +4451,7 @@ impl RemoteFile {
             return None;
         }
         Some(Self {
+            ino: entry.inode,
             path: entry.full_path.to_string(),
             xet_hash: entry.xet_hash.clone()?,
             mtime: entry.mtime,
@@ -4338,6 +4500,9 @@ struct InodeSnapshot {
     xet_hash: Option<String>,
     size: u64,
     mtime: SystemTime,
+    mtime_stored: bool,
+    mode: u16,
+    stored_file_type: u32,
     pending_deletes: Vec<String>,
     /// false for create() (new file), true for open(O_TRUNC) (overwrite).
     existed_before: bool,
@@ -4384,6 +4549,18 @@ struct StreamingChannel {
     /// Watch sender for the pending commit hook. Created in flush() on deferral,
     /// fulfilled in release() when the commit completes (or fails).
     commit_hook: std::sync::Mutex<Option<CommitHookTx>>,
+}
+
+/// How `setattr` persists a mode/mtime change, see `persist_metadata`.
+enum MetadataUpdate {
+    /// Send these fields now as `updateMetadata`.
+    Commit {
+        path: String,
+        mtime: Option<SystemTime>,
+        mode: Option<u32>,
+    },
+    /// Let the flush manager send it.
+    Flush,
 }
 
 /// Committed source attributes read under lock for `link()`.

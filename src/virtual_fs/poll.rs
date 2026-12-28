@@ -526,8 +526,8 @@ impl super::VirtualFs {
                 let materialized = inode_table
                     .get_by_path(&change.path)
                     .filter(|e| e.kind == InodeKind::File)
-                    .map(|e| (e.inode, e.is_dirty()));
-                let Some((ino, is_dirty)) = materialized else {
+                    .map(|e| (e.inode, e.is_dirty(), e.mtime_stored));
+                let Some((ino, is_dirty, mtime_stored)) = materialized else {
                     // Not materialized: an entry appeared or vanished in the
                     // nearest existing ancestor directory (possibly behind an
                     // intermediate dir we never listed), so its cached listing
@@ -559,11 +559,15 @@ impl super::VirtualFs {
                         // token", never "cleared"). A file without a stored
                         // mtime shows its upload time.
                         let uploaded_at = || change.uploaded_at.as_deref().map(crate::hub_api::mtime_from_str);
-                        let mtime = match &change.mtime {
-                            Some(Some(mtime)) => Some(crate::hub_api::mtime_with_nanos(mtime, change.mtime_nanos)),
-                            Some(None) => uploaded_at(),
-                            None if change.op == FollowOp::Add => uploaded_at(),
-                            None => None,
+                        let (mtime, new_mtime_stored) = match &change.mtime {
+                            Some(Some(mtime)) => (
+                                Some(crate::hub_api::mtime_with_nanos(mtime, change.mtime_nanos)),
+                                Some(true),
+                            ),
+                            Some(None) => (uploaded_at(), Some(false)),
+                            None if change.op == FollowOp::Add => (uploaded_at(), Some(false)),
+                            None if !mtime_stored => (uploaded_at(), None),
+                            None => (None, None),
                         };
                         // `Add` carries the file's full state (absent `mode` means no
                         // stored mode), while `Update` is a partial delta (absent `mode`
@@ -582,6 +586,7 @@ impl super::VirtualFs {
                             change.xet_hash.clone(),
                             change.size,
                             mtime,
+                            new_mtime_stored,
                             mode,
                             content_changed,
                         ) {
@@ -676,6 +681,7 @@ impl super::VirtualFs {
             etag: Option<String>,
             size: u64,
             mtime: Option<SystemTime>,
+            mtime_stored: bool,
             mode: Option<u32>,
             /// False for a metadata-only change (e.g. a remote chmod or
             /// touch): the cached pages stay valid.
@@ -720,6 +726,7 @@ impl super::VirtualFs {
                             etag: remote_oid.map(|s| s.to_string()),
                             size: remote_size,
                             mtime,
+                            mtime_stored: remote_mtime.is_some(),
                             mode: remote.mode,
                             content_changed,
                         });
@@ -753,18 +760,22 @@ impl super::VirtualFs {
                 if !at_path(&inode_table, update.ino, &update.path) {
                     continue;
                 }
-                inode_table.update_remote_file(
+                if inode_table.update_remote_file(
                     update.ino,
                     update.hash,
                     update.etag,
                     update.size,
                     update.mtime,
                     update.mode,
-                );
-                if update.content_changed {
-                    queue_file_invalidation(&inode_table, update.ino, &mut inos_to_invalidate);
-                } else {
-                    inos_to_invalidate.push((update.ino, InvalKind::AttrOnly));
+                ) {
+                    if let Some(entry) = inode_table.get_mut(update.ino) {
+                        entry.mtime_stored = update.mtime_stored;
+                    }
+                    if update.content_changed {
+                        queue_file_invalidation(&inode_table, update.ino, &mut inos_to_invalidate);
+                    } else {
+                        inos_to_invalidate.push((update.ino, InvalKind::AttrOnly));
+                    }
                 }
             }
 

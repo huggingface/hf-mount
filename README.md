@@ -313,7 +313,7 @@ RUST_LOG=hf_mount=debug hf-mount-fuse repo gpt2 /mnt/gpt2
 - **Simple writes** (default) -- append-only, in-memory, synchronous upload on close
 - **Advanced writes** (`--advanced-writes`) -- staging files on disk, random writes + seek, async debounced flush
 - **Remote sync** -- a live-follow event stream (buckets) plus background polling keep the local view in sync with remote changes
-- **POSIX metadata** -- on buckets, stored file permission bits and nanosecond mtimes (second precision on HEAD-only lookups) are read, synced, and preserved across file writes, renames, and hard links; standalone chmod/utimens on unmodified files stay in-memory until the next remote refresh or unmount, and setuid/setgid/sticky bits, ownership (chown), atime, directory modes/timestamps, and symlinks stay in-memory only
+- **POSIX metadata** -- on buckets, file permission bits (chmod) and nanosecond mtimes (touch/utimens; second precision on HEAD-only lookups) are stored on the Hub; setuid/setgid/sticky bits, ownership (chown), atime, directory modes/timestamps, and symlinks stay in-memory only, lost on unmount. A re-upload by a client that does not send modes (older hf-mount versions, `huggingface_hub`) clears the stored mode: upgrade every hf-mount that writes to a bucket together
 - **Overlay mode** (`--overlay`) -- mount point doubles as a writable local layer; remote stays read-only
 
 ## Consistency model
