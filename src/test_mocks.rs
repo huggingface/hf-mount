@@ -22,7 +22,9 @@ pub struct MockHub {
     head_responses: Mutex<HashMap<String, Option<HeadFileInfo>>>,
     pub batch_log: Mutex<Vec<Vec<BatchOp>>>,
     batch_fail_count: AtomicU32,
+    batch_fail_status: Mutex<Option<u16>>,
     batch_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    batch_calls: AtomicU32,
     /// HTTP status for the next list_tree failure.
     list_tree_fail_status: Mutex<Option<u16>>,
     /// HTTP status for the next head_file failure (used with head_fail).
@@ -60,7 +62,9 @@ impl MockHub {
             head_responses: Mutex::new(HashMap::new()),
             batch_log: Mutex::new(Vec::new()),
             batch_fail_count: AtomicU32::new(0),
+            batch_fail_status: Mutex::new(None),
             batch_barrier: Mutex::new(None),
+            batch_calls: AtomicU32::new(0),
             list_tree_fail_status: Mutex::new(None),
             head_fail_status: Mutex::new(None),
             head_fail: AtomicBool::new(false),
@@ -150,6 +154,12 @@ impl MockHub {
     }
 
     pub fn fail_next_batch(&self, n: u32) {
+        *self.batch_fail_status.lock().unwrap() = None;
+        self.batch_fail_count.store(n, Ordering::SeqCst);
+    }
+
+    pub fn fail_next_batch_with_status(&self, n: u32, status: u16) {
+        *self.batch_fail_status.lock().unwrap() = Some(status);
         self.batch_fail_count.store(n, Ordering::SeqCst);
     }
 
@@ -196,6 +206,17 @@ impl MockHub {
 
     pub fn set_batch_barrier(&self, barrier: Arc<tokio::sync::Barrier>) {
         *self.batch_barrier.lock().unwrap() = Some(barrier);
+    }
+
+    /// Later batches no longer wait (one already waiting still does).
+    pub fn clear_batch_barrier(&self) {
+        *self.batch_barrier.lock().unwrap() = None;
+    }
+
+    /// Batch calls started, including failed ones and ones still waiting on
+    /// the barrier.
+    pub fn batch_call_count(&self) -> u32 {
+        self.batch_calls.load(Ordering::SeqCst)
     }
 
     pub fn take_batch_log(&self) -> Vec<Vec<BatchOp>> {
@@ -313,6 +334,7 @@ impl HubOps for MockHub {
     }
 
     async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()> {
+        self.batch_calls.fetch_add(1, Ordering::SeqCst);
         // Await barrier if set (for TOCTOU tests)
         let barrier = self.batch_barrier.lock().unwrap().clone();
         if let Some(b) = barrier {
@@ -322,7 +344,8 @@ impl HubOps for MockHub {
         let prev = self.batch_fail_count.load(Ordering::SeqCst);
         if prev > 0 {
             self.batch_fail_count.fetch_sub(1, Ordering::SeqCst);
-            return Err(Error::hub("mock batch_operations failure"));
+            let status = *self.batch_fail_status.lock().unwrap();
+            return Err(mock_error(status, "mock batch_operations failure"));
         }
         self.batch_log.lock().unwrap().push(ops.to_vec());
         Ok(())

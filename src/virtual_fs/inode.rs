@@ -111,6 +111,17 @@ impl EvictionState {
     }
 }
 
+/// Commits this mount recently made for an inode, used to suppress late remote
+/// echoes without extending content-hash echo suppression on metadata commits.
+#[derive(Debug, Clone)]
+pub struct RecentCommits {
+    /// Last commit of any kind (content or metadata); gates `accepts_remote_metadata`.
+    pub metadata_at: Instant,
+    /// Last content commit; gates `is_earlier_own_commit` for `hashes`.
+    pub content_at: Option<Instant>,
+    pub hashes: Vec<String>,
+}
+
 /// Point-in-time view of a file, see [`InodeTable::file_snapshot`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileSnapshot {
@@ -143,6 +154,14 @@ pub struct InodeEntry {
     /// `S_IFLNK` preserved until symlink support lands) when `mode` is the
     /// file's own stored mode rather than the mount-wide `--file-mode`.
     pub stored_file_type: u32,
+    /// True when `mtime` is an explicit stored/local mtime (rather than an
+    /// upload-time or default fallback).
+    pub mtime_stored: bool,
+    /// A local chmod / mtime change the Hub doesn't have yet: committed with
+    /// the next upload, or alone (`updateMetadata`) for a clean file. Remote
+    /// reports leave the entry alone until then.
+    pub mode_dirty: bool,
+    pub mtime_dirty: bool,
     pub uid: u32,
     pub gid: u32,
     pub atime: SystemTime,
@@ -185,7 +204,7 @@ pub struct InodeEntry {
     /// rewritten quickly the report of an earlier commit can arrive after a
     /// later one: such a report must not roll the file back. `None` for files
     /// this mount never committed or not within `RECENT_COMMIT_TTL`.
-    pub recent_commits: Option<Box<(Instant, Vec<String>)>>,
+    pub recent_commits: Option<Box<RecentCommits>>,
     pub children: Vec<DirChild>,
     /// Name → ino lookup for `lookup_child`. Kept in sync with `children`
     /// via the `add_child` / `remove_child_*` helpers so a directory with
@@ -288,6 +307,72 @@ impl InodeEntry {
         }
     }
 
+    /// A local mode or mtime change is not on the Hub yet.
+    pub fn meta_dirty(&self) -> bool {
+        self.mode_dirty || self.mtime_dirty
+    }
+
+    /// Whether a remote report may change this entry's mode and mtime alone
+    /// (its content unchanged). Not while a local change is pending, nor
+    /// within `RECENT_COMMIT_TTL` of this mount's last commit: a HEAD, a
+    /// listing or a live-follow report sent before that commit can arrive
+    /// after it and would roll it back (and the next upload would write the
+    /// stale value back to the Hub). A real remote change applies on the next
+    /// poll or HEAD after the window.
+    pub fn accepts_remote_metadata(&self) -> bool {
+        !self.meta_dirty()
+            && self
+                .recent_commits
+                .as_deref()
+                .is_none_or(|r| r.metadata_at.elapsed() >= RECENT_COMMIT_TTL)
+    }
+
+    /// A commit sent this mtime and/or mode (`Some(None)`: no stored mode):
+    /// clear the dirty flags they settle, unless a newer local change
+    /// replaced them meanwhile.
+    pub fn committed_metadata(&mut self, mtime: Option<SystemTime>, mode: Option<Option<u32>>) {
+        if mtime.is_some_and(|m| m == self.mtime) {
+            self.mtime_dirty = false;
+        }
+        if mode.is_some_and(|m| m == self.stored_mode()) {
+            self.mode_dirty = false;
+        }
+        self.note_own_commit(None);
+    }
+
+    /// Clear `mtime_dirty` / `mode_dirty` for a failed `UpdateMetadata` that
+    /// will not be retried, without touching flags superseded by newer changes.
+    pub fn clear_meta_dirty(&mut self, mtime: Option<SystemTime>, mode: Option<u32>) {
+        if mtime.is_some_and(|m| m == self.mtime) {
+            self.mtime_dirty = false;
+        }
+        if mode.is_some_and(|m| Some(m) == self.stored_mode()) {
+            self.mode_dirty = false;
+        }
+    }
+
+    /// Record a commit of this mount for the file (and its content hash, if
+    /// it sent one), see `recent_commits`. A metadata-only commit (`hash: None`)
+    /// refreshes `metadata_at` without extending `content_at` for older hashes.
+    fn note_own_commit(&mut self, hash: Option<&str>) {
+        let now = Instant::now();
+        let recent = self.recent_commits.get_or_insert_with(|| {
+            Box::new(RecentCommits {
+                metadata_at: now,
+                content_at: None,
+                hashes: Vec::new(),
+            })
+        });
+        recent.metadata_at = now;
+        if let Some(hash) = hash {
+            if recent.content_at.is_some_and(|at| at.elapsed() >= RECENT_COMMIT_TTL) {
+                recent.hashes.clear();
+            }
+            recent.content_at = Some(now);
+            recent.hashes.push(hash.to_string());
+        }
+    }
+
     /// Mark the inode as dirty, incrementing the generation counter.
     pub fn set_dirty(&mut self) {
         self.dirty_generation = self.dirty_generation.saturating_add(1);
@@ -313,14 +398,14 @@ impl InodeEntry {
     /// `RECENT_COMMIT_TTL`, while the file still holds this mount's last
     /// commit, looks the same and is ignored: hashes do not tell them apart.
     pub fn is_earlier_own_commit(&self, hash: &str) -> bool {
-        let Some((at, hashes)) = self.recent_commits.as_deref() else {
+        let Some(recent) = self.recent_commits.as_deref() else {
             return false;
         };
         let current = self.xet_hash.as_deref();
-        at.elapsed() < RECENT_COMMIT_TTL
+        recent.content_at.is_some_and(|at| at.elapsed() < RECENT_COMMIT_TTL)
             && current != Some(hash)
-            && hashes.last().map(String::as_str) == current
-            && hashes.iter().any(|own| own == hash)
+            && recent.hashes.last().map(String::as_str) == current
+            && recent.hashes.iter().any(|own| own == hash)
     }
 
     /// Apply a successful commit: update hash, size, timestamps, and
@@ -329,14 +414,7 @@ impl InodeEntry {
         // Recorded even when a newer write superseded this one: the commit
         // reached the Hub, so its report may still arrive. The list restarts
         // after a quiet `RECENT_COMMIT_TTL`, which bounds it.
-        let recent = self
-            .recent_commits
-            .get_or_insert_with(|| Box::new((Instant::now(), Vec::new())));
-        if recent.0.elapsed() >= RECENT_COMMIT_TTL {
-            recent.1.clear();
-        }
-        recent.0 = Instant::now();
-        recent.1.push(hash.to_string());
+        self.note_own_commit(Some(hash));
         if self.clear_dirty_if(dirty_generation) {
             // Only update metadata when the generation matches. A concurrent
             // writer may have advanced the generation with newer content;
@@ -410,6 +488,9 @@ impl InodeTable {
             mtime: UNIX_EPOCH,
             mode: 0o755,
             stored_file_type: 0,
+            mtime_stored: false,
+            mode_dirty: false,
+            mtime_dirty: false,
             uid: 0,
             gid: 0,
             atime: UNIX_EPOCH,
@@ -557,6 +638,7 @@ impl InodeTable {
             if e.kind != InodeKind::File
                 || e.nlink == 0
                 || e.is_dirty()
+                || e.meta_dirty()
                 || !e.pending_deletes.is_empty()
                 || e.eviction.open_handles.load(Ordering::Relaxed) > 0
             {
@@ -752,6 +834,9 @@ impl InodeTable {
             mtime,
             mode,
             stored_file_type: 0,
+            mtime_stored: false,
+            mode_dirty: false,
+            mtime_dirty: false,
             uid,
             gid,
             atime: mtime,
@@ -804,11 +889,12 @@ impl InodeTable {
         self.path_to_inode.insert(Arc::from(path), inode);
     }
 
-    /// Return inodes of all dirty files (excludes symlinks — they have no content to flush).
+    /// Return inodes of all files with something to flush: content, or a
+    /// mode/mtime change alone (excludes symlinks — they have no content to flush).
     pub fn dirty_inos(&self) -> Vec<u64> {
         self.inodes
             .values()
-            .filter(|e| e.kind == InodeKind::File && e.is_dirty() && e.nlink > 0)
+            .filter(|e| e.kind == InodeKind::File && (e.is_dirty() || e.meta_dirty()) && e.nlink > 0)
             .map(|e| e.inode)
             .collect()
     }
@@ -826,14 +912,15 @@ impl InodeTable {
                 size: e.size,
                 mtime: e.mtime,
                 stored_mode: e.stored_mode(),
-                dirty: e.is_dirty(),
+                dirty: e.is_dirty() || e.meta_dirty(),
             })
             .collect()
     }
 
     /// Update remote file metadata (only if not dirty). Returns true if updated.
     /// `mode` is the remote stored `st_mode` and `new_mtime` its mtime (`None`
-    /// keeps the current one).
+    /// keeps the current one); they apply alone only per
+    /// `accepts_remote_metadata`.
     pub fn update_remote_file(
         &mut self,
         ino: u64,
@@ -855,6 +942,8 @@ impl InodeTable {
             // matches xet_hash. An in-flight download observes this under
             // its post-check and won't re-flag the cache.
             entry.staging_is_current = false;
+        } else if !entry.accepts_remote_metadata() {
+            return false;
         }
         entry.xet_hash = new_hash;
         entry.etag = new_etag;
@@ -883,9 +972,9 @@ impl InodeTable {
     }
 
     /// Whether remote state must leave `entry` alone: it holds local writes
-    /// not flushed yet, or a rename in flight moves it.
+    /// or a mode/mtime change not flushed yet, or a rename in flight moves it.
     pub fn is_held_locally(&self, entry: &InodeEntry) -> bool {
-        entry.is_dirty() || self.in_rename(&entry.full_path)
+        entry.is_dirty() || entry.meta_dirty() || self.in_rename(&entry.full_path)
     }
 
     /// Whether a remote report of `ino` with `hash` may change it.
@@ -997,17 +1086,22 @@ impl InodeTable {
 
     /// Merge a partial remote metadata update into a materialized file:
     /// `None` fields keep their current value (`mode: Some(None)` clears the
-    /// stored mode). Skips dirty files (local writes win until flushed).
-    /// `content_changed` is false for metadata-only updates (keeping the
-    /// staging cache valid). Returns true if applied.
+    /// stored mode). Skips dirty files (local writes win until flushed); a
+    /// mode/mtime change alone applies per `accepts_remote_metadata`.
+    /// `content_hint` is true when the event represents a content write (even
+    /// if hash was omitted or size matched), invalidating the staging cache.
+    /// `mtime_stored` updates `entry.mtime_stored` when `Some`. Returns true
+    /// if applied.
+    #[allow(clippy::too_many_arguments)]
     pub fn merge_remote_file(
         &mut self,
         ino: u64,
         hash: Option<String>,
         size: Option<u64>,
         mtime: Option<SystemTime>,
+        mtime_stored: Option<bool>,
         mode: Option<Option<u32>>,
-        content_changed: bool,
+        content_hint: bool,
     ) -> bool {
         if !self.accepts_remote(ino, hash.as_deref()) {
             return false;
@@ -1015,6 +1109,11 @@ impl InodeTable {
         let Some(entry) = self.inodes.get_mut(&ino) else {
             return false;
         };
+        let content_changed =
+            hash.as_ref().is_some_and(|h| entry.xet_hash.as_ref() != Some(h)) || size.is_some_and(|s| s != entry.size);
+        if !content_changed && !entry.accepts_remote_metadata() {
+            return false;
+        }
         if let Some(hash) = hash {
             entry.xet_hash = Some(hash);
         }
@@ -1027,7 +1126,10 @@ impl InodeTable {
         if let Some(mtime) = mtime {
             entry.mtime = mtime;
         }
-        if content_changed {
+        if let Some(stored) = mtime_stored {
+            entry.mtime_stored = stored;
+        }
+        if content_changed || content_hint {
             // Remote moved under us; the staging cache (if any) no longer
             // matches xet_hash (see update_remote_file).
             entry.staging_is_current = false;
@@ -1348,7 +1450,7 @@ mod tests {
         let second = entry.dirty_generation;
         entry.apply_commit("h2", 1, second);
         assert!(entry.is_earlier_own_commit("h1"));
-        assert!(!table.merge_remote_file(ino, Some("h1".to_string()), Some(1), None, None, true));
+        assert!(!table.merge_remote_file(ino, Some("h1".to_string()), Some(1), None, None, None, true));
         assert_eq!(table.get(ino).unwrap().xet_hash.as_deref(), Some("h2"));
     }
 
@@ -1375,8 +1477,8 @@ mod tests {
             let generation = entry.dirty_generation;
             entry.apply_commit(hash, 1, generation);
         }
-        assert!(table.merge_remote_file(ino, Some("other".to_string()), Some(5), None, None, true));
-        assert!(table.merge_remote_file(ino, Some("h1".to_string()), Some(1), None, None, true));
+        assert!(table.merge_remote_file(ino, Some("other".to_string()), Some(5), None, None, None, true));
+        assert!(table.merge_remote_file(ino, Some("h1".to_string()), Some(1), None, None, None, true));
         assert_eq!(table.get(ino).unwrap().xet_hash.as_deref(), Some("h1"));
     }
 
@@ -2820,5 +2922,87 @@ mod tests {
         let a2 = mk_file(&mut table, "a.txt");
         assert_child_index_consistent(&table);
         assert_eq!(table.lookup_child(ROOT_INODE, "a.txt").map(|e| e.inode), Some(a2));
+    }
+
+    /// An entry with a local mode or mtime not on the Hub yet must not be
+    /// evicted, while clean files stay eligible.
+    #[test]
+    fn test_eviction_keeps_pending_metadata() {
+        let mut table = InodeTable::new(false);
+        let clean = table.insert(
+            ROOT_INODE,
+            "clean.txt".to_string(),
+            "clean.txt".to_string(),
+            InodeKind::File,
+            10,
+            UNIX_EPOCH,
+            Some("h1".to_string()),
+            0o644,
+            0,
+            0,
+        );
+        let chmodded = table.insert(
+            ROOT_INODE,
+            "f.txt".to_string(),
+            "f.txt".to_string(),
+            InodeKind::File,
+            10,
+            UNIX_EPOCH,
+            Some("h2".to_string()),
+            0o755,
+            0,
+            0,
+        );
+        table.get_mut(chmodded).unwrap().mode_dirty = true;
+
+        let candidates: Vec<u64> = table.lru_candidates(10).into_iter().map(|(ino, ..)| ino).collect();
+        assert_eq!(candidates, vec![clean]);
+        assert_eq!(table.staging_gc_candidates().len(), 2, "staging GC ignores metadata");
+        assert!(!table.evict_if_safe(chmodded));
+        assert!(table.evict_if_safe(clean));
+    }
+
+    /// A metadata-only commit refreshes `metadata_at` (suppressing stale
+    /// metadata echoes) without extending `content_at` for older content hashes.
+    #[test]
+    fn committed_metadata_does_not_extend_content_hash_ttl() {
+        let mut table = InodeTable::new(false);
+        let ino = table.insert(
+            ROOT_INODE,
+            "f".to_string(),
+            "f".to_string(),
+            InodeKind::File,
+            1,
+            UNIX_EPOCH,
+            None,
+            0o644,
+            0,
+            0,
+        );
+        for hash in ["h1", "h2"] {
+            let entry = table.get_mut(ino).unwrap();
+            entry.set_dirty();
+            let generation = entry.dirty_generation;
+            entry.apply_commit(hash, 1, generation);
+        }
+        // Expire the content-commit timestamp past RECENT_COMMIT_TTL.
+        let expired = Instant::now() - RECENT_COMMIT_TTL - std::time::Duration::from_secs(1);
+        let entry = table.get_mut(ino).unwrap();
+        entry.recent_commits.as_mut().unwrap().content_at = Some(expired);
+
+        // Now record a metadata-only commit.
+        entry.mode = 0o755;
+        entry.mark_mode_stored();
+        entry.mode_dirty = true;
+        entry.committed_metadata(None, Some(Some(0o100755)));
+
+        assert!(
+            !entry.accepts_remote_metadata(),
+            "recent metadata commit suppresses echoes"
+        );
+        assert!(
+            !entry.is_earlier_own_commit("h1"),
+            "metadata commit must not extend expired content hash TTL"
+        );
     }
 }

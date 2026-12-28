@@ -371,6 +371,18 @@ struct FlushItem {
     /// Committed along with the content (last write or explicit setattr).
     mtime: SystemTime,
     mode: Option<u32>,
+    /// Mode/mtime changed since the last commit: commit even when content hash
+    /// is unchanged.
+    meta_dirty: bool,
+}
+
+/// A clean file whose mode and/or mtime changed: sent as `updateMetadata`,
+/// without an upload.
+struct MetadataItem {
+    ino: u64,
+    full_path: String,
+    mtime: Option<SystemTime>,
+    mode: Option<u32>,
 }
 
 async fn upload_chunks(xet: &dyn XetOps, items: &[FlushItem]) -> Result<Vec<XetFileInfo>> {
@@ -441,12 +453,15 @@ async fn flush_batch(
         _staging_guards.push(staging.lock(*ino).lock_owned().await);
     }
 
-    // Snapshot dirty_generation so we only clear dirty if no concurrent writer advanced it.
+    // Phase 1: snapshot and upload content-dirty files under per-inode staging locks.
+    // Metadata-only updates are snapshotted in phase 2 (after uploads) so a file
+    // renamed or unlinked during upload_chunks is never sent stale, and a missing
+    // remote path in `updateMetadata` can never abort content commits.
     let to_flush: Vec<FlushItem> = {
         let inode_table = inodes.read().expect("inodes poisoned");
         deduped
-            .into_iter()
-            .filter_map(|ino| {
+            .iter()
+            .filter_map(|&ino| {
                 let entry = match inode_table.get(ino) {
                     Some(e) => e,
                     None => {
@@ -459,7 +474,6 @@ async fn flush_batch(
                     return None;
                 }
                 if !entry.is_dirty() {
-                    debug!("flush: ino={} path={} not dirty, skipping", ino, entry.full_path);
                     return None;
                 }
                 let staging_path = staging_dir.path(ino);
@@ -479,29 +493,26 @@ async fn flush_batch(
                     prev_xet_hash: entry.xet_hash.clone(),
                     mtime: entry.mtime,
                     mode: entry.stored_mode(),
+                    meta_dirty: entry.meta_dirty(),
                 })
             })
             .collect()
     };
 
-    if to_flush.is_empty() {
-        // Drop guards before gc — gc_one acquires the same per-inode locks.
-        drop(_staging_guards);
-        // Still reclaim if other clean staging files pushed us over budget.
-        staging.gc(inodes).await;
-        return;
-    }
-
-    let upload_results = match upload_chunks(xet_sessions, &to_flush).await {
-        Ok(files) => files,
-        Err(e) => {
-            error!("Batch upload failed, aborting flush: {}", e);
-            let msg = format!("upload failed: {e}");
-            let mut errs = flush_errors.lock().expect("flush_errors poisoned");
-            for item in &to_flush {
-                errs.insert(item.ino, msg.clone());
+    let upload_results = if to_flush.is_empty() {
+        None
+    } else {
+        match upload_chunks(xet_sessions, &to_flush).await {
+            Ok(files) => Some(files),
+            Err(e) => {
+                error!("Batch upload failed, aborting content flush: {}", e);
+                let msg = format!("upload failed: {e}");
+                let mut errs = flush_errors.lock().expect("flush_errors poisoned");
+                for item in &to_flush {
+                    errs.insert(item.ino, msg.clone());
+                }
+                None
             }
-            return;
         }
     };
 
@@ -509,107 +520,220 @@ async fn flush_batch(
     // gc() calls below (which acquire the same per-inode locks) can proceed.
     drop(_staging_guards);
 
-    if upload_results.is_empty() {
-        return;
-    }
+    let mut changed_count = 0usize;
+    let mut unchanged_count = 0usize;
 
-    // Hub API requires all adds before all deletes.
-    let mut ops = Vec::new();
-    let mut delete_ops = Vec::new();
-    let mut unchanged = vec![false; to_flush.len()];
+    if let Some(upload_results) = upload_results
+        && !upload_results.is_empty()
+    {
+        // Hub API requires all adds before all deletes.
+        let mut ops = Vec::new();
+        let mut delete_ops = Vec::new();
+        let mut unchanged = vec![false; to_flush.len()];
 
-    for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
-        if item.pending_deletes.is_empty() && item.prev_xet_hash.as_deref() == Some(file_info.hash()) {
-            debug!(
-                "flush_batch: unchanged ino={} path={} (hash {})",
+        for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
+            if item.pending_deletes.is_empty()
+                && !item.meta_dirty
+                && item.prev_xet_hash.as_deref() == Some(file_info.hash())
+            {
+                debug!(
+                    "flush_batch: unchanged ino={} path={} (hash {})",
+                    item.ino,
+                    item.full_path,
+                    file_info.hash()
+                );
+                unchanged[i] = true;
+                continue;
+            }
+            info!(
+                "Uploaded file ino={} path={} xet_hash={} size={}",
                 item.ino,
                 item.full_path,
-                file_info.hash()
+                file_info.hash(),
+                file_info.file_size().expect("upload returned XetFileInfo without size")
             );
-            unchanged[i] = true;
-            continue;
+            ops.push(BatchOp::add_file(
+                item.full_path.clone(),
+                file_info.hash().to_string(),
+                item.mtime,
+                item.mode,
+            ));
+            for old_path in &item.pending_deletes {
+                delete_ops.push(BatchOp::DeleteFile { path: old_path.clone() });
+            }
         }
-        info!(
-            "Uploaded file ino={} path={} xet_hash={} size={}",
-            item.ino,
-            item.full_path,
-            file_info.hash(),
-            file_info.file_size().expect("upload returned XetFileInfo without size")
-        );
-        ops.push(BatchOp::add_file(
-            item.full_path.clone(),
-            file_info.hash().to_string(),
-            item.mtime,
-            item.mode,
-        ));
-        for old_path in &item.pending_deletes {
-            delete_ops.push(BatchOp::DeleteFile { path: old_path.clone() });
-        }
-    }
 
-    // Clear dirty on unchanged files without waiting for the Hub round-trip.
-    {
-        let mut inode_table = inodes.write().expect("inodes poisoned");
-        for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
-            if unchanged[i]
-                && let Some(entry) = inode_table.get_mut(item.ino)
-            {
-                entry.apply_commit(
-                    file_info.hash(),
-                    file_info.file_size().expect("upload returned XetFileInfo without size"),
-                    item.dirty_generation,
-                );
+        // Clear dirty on unchanged files without waiting for the Hub round-trip.
+        {
+            let mut inode_table = inodes.write().expect("inodes poisoned");
+            for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
+                if unchanged[i]
+                    && let Some(entry) = inode_table.get_mut(item.ino)
+                {
+                    entry.apply_commit(
+                        file_info.hash(),
+                        file_info.file_size().expect("upload returned XetFileInfo without size"),
+                        item.dirty_generation,
+                    );
+                }
+            }
+        }
+
+        ops.append(&mut delete_ops);
+        changed_count = unchanged.iter().filter(|u| !**u).count();
+        unchanged_count = unchanged.len() - changed_count;
+
+        if !ops.is_empty() {
+            if let Err(e) = hub_client.batch_operations(&ops).await {
+                error!("Batch commit failed: {}", e);
+                let msg = format!("commit failed: {e}");
+                let mut errs = flush_errors.lock().expect("flush_errors poisoned");
+                for (i, item) in to_flush.iter().enumerate() {
+                    if !unchanged[i] {
+                        errs.insert(item.ino, msg.clone());
+                    }
+                }
+            } else {
+                let mut inode_table = inodes.write().expect("inodes poisoned");
+                for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
+                    if !unchanged[i]
+                        && let Some(entry) = inode_table.get_mut(item.ino)
+                    {
+                        entry.apply_commit(
+                            file_info.hash(),
+                            file_info.file_size().expect("upload returned XetFileInfo without size"),
+                            item.dirty_generation,
+                        );
+                        entry.committed_metadata(Some(item.mtime), Some(item.mode));
+                    }
+                }
             }
         }
     }
 
-    ops.append(&mut delete_ops);
+    // Phase 2: snapshot and commit metadata-only changes (`updateMetadata`) on
+    // clean files, isolated from content uploads so a remotely deleted/renamed
+    // file cannot poison content commits or other metadata updates.
+    let metadata_items: Vec<MetadataItem> = {
+        let inode_table = inodes.read().expect("inodes poisoned");
+        deduped
+            .iter()
+            .filter_map(|&ino| {
+                let entry = inode_table.get(ino)?;
+                if entry.nlink == 0 || entry.is_dirty() || !entry.meta_dirty() || entry.xet_hash.is_none() {
+                    return None;
+                }
+                let mtime = entry.mtime_dirty.then_some(entry.mtime);
+                let mode = entry.mode_dirty.then(|| entry.stored_mode()).flatten();
+                if mtime.is_none() && mode.is_none() {
+                    return None;
+                }
+                Some(MetadataItem {
+                    ino,
+                    full_path: entry.full_path.to_string(),
+                    mtime,
+                    mode,
+                })
+            })
+            .collect()
+    };
 
-    if ops.is_empty() {
-        let gc_count = staging.gc(inodes).await;
-        info!(
-            "Batch flush: all {} file(s) unchanged, no Hub commit needed, {} staging file(s) reclaimed",
-            to_flush.len(),
-            gc_count
-        );
-        return;
-    }
-
-    if let Err(e) = hub_client.batch_operations(&ops).await {
-        error!("Batch commit failed: {}", e);
-        let msg = format!("commit failed: {e}");
-        let mut errs = flush_errors.lock().expect("flush_errors poisoned");
-        for (i, item) in to_flush.iter().enumerate() {
-            if !unchanged[i] {
-                errs.insert(item.ino, msg.clone());
-            }
-        }
-        return;
-    }
-
-    {
-        let mut inode_table = inodes.write().expect("inodes poisoned");
-        for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
-            if !unchanged[i]
-                && let Some(entry) = inode_table.get_mut(item.ino)
-            {
-                entry.apply_commit(
-                    file_info.hash(),
-                    file_info.file_size().expect("upload returned XetFileInfo without size"),
-                    item.dirty_generation,
-                );
-            }
-        }
-    }
+    let meta_committed = if metadata_items.is_empty() {
+        0
+    } else {
+        flush_metadata_items(&metadata_items, hub_client, inodes, flush_errors).await
+    };
 
     let gc_count = staging.gc(inodes).await;
 
-    let changed_count = unchanged.iter().filter(|u| !**u).count();
-    let unchanged_count = unchanged.len() - changed_count;
-    info!(
-        "Batch flush completed: {} file(s) committed, {} unchanged, {} staging file(s) reclaimed",
-        changed_count, unchanged_count, gc_count
-    );
+    if changed_count > 0 || meta_committed > 0 || unchanged_count > 0 {
+        info!(
+            "Batch flush completed: {} file(s) committed, {} metadata update(s), {} unchanged, {} staging file(s) reclaimed",
+            changed_count, meta_committed, unchanged_count, gc_count
+        );
+    }
+}
+
+/// Returns true for permanent path/payload rejections (400/404/422, e.g. when
+/// a clean file was deleted or renamed remotely before its metadata update
+/// flushed). Auth errors (401/403) are excluded so token rotation can recover.
+fn is_permanent_client_error(e: &Error) -> bool {
+    matches!(e.status(), Some(400 | 404 | 422))
+}
+
+async fn flush_metadata_items(
+    items: &[MetadataItem],
+    hub_client: &dyn HubOps,
+    inodes: &RwLock<InodeTable>,
+    flush_errors: &Mutex<HashMap<u64, String>>,
+) -> usize {
+    let ops: Vec<BatchOp> = items
+        .iter()
+        .map(|item| BatchOp::update_metadata(item.full_path.clone(), item.mtime, item.mode))
+        .collect();
+
+    match hub_client.batch_operations(&ops).await {
+        Ok(()) => {
+            let mut inode_table = inodes.write().expect("inodes poisoned");
+            for item in items {
+                if let Some(entry) = inode_table.get_mut(item.ino) {
+                    entry.committed_metadata(item.mtime, item.mode.map(Some));
+                }
+            }
+            items.len()
+        }
+        Err(e) if is_permanent_client_error(&e) => {
+            if items.len() == 1 {
+                let item = &items[0];
+                warn!(
+                    "Dropping rejected metadata update for {} ({}): {}",
+                    item.full_path, item.ino, e
+                );
+                if let Some(entry) = inodes.write().expect("inodes poisoned").get_mut(item.ino) {
+                    entry.clear_meta_dirty(item.mtime, item.mode);
+                }
+                return 0;
+            }
+            // Retry individually so one missing/renamed path doesn't block the rest.
+            let mut committed = 0;
+            for (item, op) in items.iter().zip(ops) {
+                match hub_client.batch_operations(&[op]).await {
+                    Ok(()) => {
+                        if let Some(entry) = inodes.write().expect("inodes poisoned").get_mut(item.ino) {
+                            entry.committed_metadata(item.mtime, item.mode.map(Some));
+                        }
+                        committed += 1;
+                    }
+                    Err(item_err) if is_permanent_client_error(&item_err) => {
+                        warn!(
+                            "Dropping rejected metadata update for {} ({}): {}",
+                            item.full_path, item.ino, item_err
+                        );
+                        if let Some(entry) = inodes.write().expect("inodes poisoned").get_mut(item.ino) {
+                            entry.clear_meta_dirty(item.mtime, item.mode);
+                        }
+                    }
+                    Err(item_err) => {
+                        error!("Metadata update commit failed for {}: {}", item.full_path, item_err);
+                        flush_errors
+                            .lock()
+                            .expect("flush_errors poisoned")
+                            .insert(item.ino, format!("commit failed: {item_err}"));
+                    }
+                }
+            }
+            committed
+        }
+        Err(e) => {
+            error!("Batch metadata commit failed: {}", e);
+            let msg = format!("commit failed: {e}");
+            let mut errs = flush_errors.lock().expect("flush_errors poisoned");
+            for item in items {
+                errs.insert(item.ino, msg.clone());
+            }
+            0
+        }
+    }
 }
 
 #[tokio::test]
@@ -628,6 +752,7 @@ async fn upload_chunks_preserves_order_and_limits_parallel_bytes() {
             prev_xet_hash: None,
             mtime: SystemTime::UNIX_EPOCH,
             mode: None,
+            meta_dirty: false,
         })
         .collect();
 

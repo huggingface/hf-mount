@@ -419,3 +419,86 @@ async fn test_fuse_periodic_flush_publishes_open_file() {
         panic!("periodic flush test failed: {e}");
     }
 }
+
+/// Modes and mtimes (to the nanosecond) set through one mount are stored on
+/// the Hub and come back on the next mount, in either write mode.
+#[tokio::test]
+async fn test_fuse_metadata_survives_remount() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let guard = match common::setup_bucket("fuse-metadata").await {
+        Some(g) => g,
+        None => return,
+    };
+    let mount_point = format!("/tmp/hf-mount-meta-mnt-{}", std::process::id());
+    let cache_dir = format!("/tmp/hf-mount-meta-cache-{}", std::process::id());
+    let t1 = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    let t2 = UNIX_EPOCH + Duration::new(1_710_000_000, 987_654_321);
+
+    let run = |extra_args: &[&str], phase: &dyn Fn(&str)| {
+        std::fs::remove_dir_all(&cache_dir).ok();
+        let child = common::mount_bucket(&guard.bucket_id, &mount_point, &cache_dir, extra_args);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| phase(&mount_point)));
+        common::unmount(&mount_point, child, 30);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    };
+    let set_mtime = |path: &str, t: SystemTime| std::fs::File::open(path).unwrap().set_modified(t).unwrap();
+    let perm = |path: &str| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let mtime = |path: &str| std::fs::metadata(path).unwrap().modified().unwrap();
+    let hub_state = || async {
+        let entries = common::fs_tests::list_tree_all(&guard.hub).await.unwrap();
+        entries
+            .into_iter()
+            .filter(|e| e.entry_type == "file")
+            .map(|e| (e.path.clone(), (e.mode, e.stored_mtime())))
+            .collect::<HashMap<_, _>>()
+    };
+
+    run(&["--advanced-writes"], &|mp| {
+        std::fs::write(format!("{mp}/run.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(format!("{mp}/run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(format!("{mp}/data.txt"), b"data").unwrap();
+        set_mtime(&format!("{mp}/data.txt"), t1);
+        std::fs::create_dir(format!("{mp}/d")).unwrap();
+        std::fs::write(format!("{mp}/d/f.txt"), b"inside").unwrap();
+        std::fs::set_permissions(format!("{mp}/d/f.txt"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(format!("{mp}/d"), format!("{mp}/e")).unwrap();
+    });
+    let hub = hub_state().await;
+    assert_eq!(hub["run.sh"].0, Some(0o100755), "{hub:?}");
+    assert_eq!(hub["data.txt"].1, Some(t1), "{hub:?}");
+    assert_eq!(hub["e/f.txt"].0, Some(0o100700), "{hub:?}");
+    assert!(!hub.keys().any(|p| p.starts_with("d/")), "{hub:?}");
+
+    run(&[], &|mp| {
+        assert_eq!(perm(&format!("{mp}/run.sh")), 0o755);
+        assert_eq!(mtime(&format!("{mp}/data.txt")), t1);
+        assert_eq!(perm(&format!("{mp}/e/f.txt")), 0o700);
+
+        std::fs::set_permissions(format!("{mp}/data.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        set_mtime(&format!("{mp}/run.sh"), t2);
+    });
+    let hub = hub_state().await;
+    assert_eq!(hub["data.txt"], (Some(0o100600), Some(t1)), "{hub:?}");
+    assert_eq!(hub["run.sh"], (Some(0o100755), Some(t2)), "{hub:?}");
+
+    run(&["--advanced-writes"], &|mp| {
+        assert_eq!(perm(&format!("{mp}/data.txt")), 0o600);
+        assert_eq!(mtime(&format!("{mp}/run.sh")), t2);
+
+        // Standalone chmod & utimens on clean files in --advanced-writes mode
+        // must also persist via batched UpdateMetadata on unmount.
+        std::fs::set_permissions(format!("{mp}/data.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        set_mtime(&format!("{mp}/e/f.txt"), t2);
+    });
+    let hub = hub_state().await;
+    assert_eq!(hub["data.txt"], (Some(0o100640), Some(t1)), "{hub:?}");
+    assert_eq!(hub["e/f.txt"], (Some(0o100700), Some(t2)), "{hub:?}");
+
+    std::fs::remove_dir_all(&mount_point).ok();
+    std::fs::remove_dir_all(&cache_dir).ok();
+}

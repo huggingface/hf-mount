@@ -3207,14 +3207,32 @@ fn follow_update_applies_in_place_and_merges_fields() {
 
         let mtime_of = || vfs.inode_table.read().unwrap().get(attr.ino).unwrap().mtime;
 
-        // Identical re-upload: only uploadedAt — stored mtime is unchanged.
-        let mtime_before = mtime_of();
+        // File has no stored mtime yet: an update with only uploadedAt
+        // advances its displayed upload time.
+        assert_eq!(mtime_of(), crate::hub_api::mtime_from_str("2026-05-01T00:00:00Z"));
         let mut change = follow_change("file.txt", FollowOp::Update);
         change.uploaded_at = Some("2026-05-01T00:00:01Z".to_string());
         VirtualFs::apply_follow_changes(&[change], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
-        assert_eq!(mtime_of(), mtime_before, "absent mtime must keep the current one");
+        assert_eq!(
+            mtime_of(),
+            crate::hub_api::mtime_from_str("2026-05-01T00:00:01Z"),
+            "upload-time fallback should advance on re-upload"
+        );
 
-        // A re-upload that cleared the stored mtime shows uploadedAt.
+        // Once the file has a stored mtime, a bare re-upload carrying only
+        // uploadedAt (absent mtime) keeps the stored mtime.
+        let stored = crate::hub_api::mtime_from_str("2026-05-01T00:00:01.500Z");
+        let mut set_stored = follow_change("file.txt", FollowOp::Update);
+        set_stored.mtime = Some(Some("2026-05-01T00:00:01.500Z".to_string()));
+        VirtualFs::apply_follow_changes(&[set_stored], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(mtime_of(), stored);
+
+        let mut reupload = follow_change("file.txt", FollowOp::Update);
+        reupload.uploaded_at = Some("2026-05-01T00:00:01Z".to_string());
+        VirtualFs::apply_follow_changes(&[reupload], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(mtime_of(), stored, "absent mtime must keep the stored mtime");
+
+        // A re-upload that cleared the stored mtime (explicit null) falls back to uploadedAt.
         let mut change = follow_change("file.txt", FollowOp::Update);
         change.uploaded_at = Some("2026-05-01T00:00:02Z".to_string());
         change.mtime = Some(None);
@@ -8030,4 +8048,629 @@ fn remote_symlink_mode_bits_preserved_on_rename_and_link() {
             logs[0]
         );
     });
+}
+
+/// chmod / utimens on an unmodified remote file in simple mode send
+/// `updateMetadata` (no re-upload), and roll back local state if the Hub rejects.
+#[test]
+fn setattr_clean_file_sends_update_metadata() {
+    let hub = MockHub::new();
+    hub.add_file("script.sh", 10, Some("h1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "script.sh").await.unwrap();
+        let initial_mtime = attr.mtime;
+
+        // chmod sends mode only.
+        let updated = vfs
+            .setattr(attr.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(updated.perm, 0o755);
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::UpdateMetadata {
+                    path,
+                    mtime: None,
+                    mtime_nanos: None,
+                    mode: Some(0o100755),
+                } if path == "script.sh"
+            ),
+            "expected UpdateMetadata(mode), got {logs:?}"
+        );
+
+        // utimens sends mtime + mtime_nanos only.
+        let t = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        let updated = vfs
+            .setattr(attr.ino, None, None, None, None, None, Some(t))
+            .await
+            .unwrap();
+        assert_eq!(updated.mtime, t);
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::UpdateMetadata {
+                    path,
+                    mtime: Some(ms),
+                    mtime_nanos: Some(ns),
+                    mode: None,
+                } if path == "script.sh" && sent_mtime(*ms, *ns) == t
+            ),
+            "expected UpdateMetadata(mtime), got {logs:?}"
+        );
+
+        // chown and atime stay local: no Hub call.
+        vfs.setattr(attr.ino, None, None, Some(42), Some(42), Some(t), None)
+            .await
+            .unwrap();
+        assert!(hub.take_batch_log().is_empty());
+
+        // Setuid-only change on an already-0755 file stays local: no Hub call.
+        vfs.setattr(attr.ino, None, Some(0o4755), None, None, None, None)
+            .await
+            .unwrap();
+        assert!(hub.take_batch_log().is_empty());
+
+        // Hub failure rolls back mode and mtime.
+        hub.fail_next_batch(1);
+        let err = vfs
+            .setattr(attr.ino, None, Some(0o600), None, None, None, Some(initial_mtime))
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::EIO);
+        let after_fail = vfs.getattr(attr.ino).unwrap();
+        assert_eq!(after_fail.perm, 0o4755);
+        assert_eq!(after_fail.mtime, t);
+        let entry = vfs.inode_table.read().unwrap().get(attr.ino).unwrap().clone();
+        assert!(
+            !entry.meta_dirty(),
+            "failed simple-mode update must not stay meta_dirty"
+        );
+    });
+}
+
+/// Advanced writes: a chmod on a dirty file rides along with its pending
+/// `AddFile` rather than sending a separate `UpdateMetadata`.
+#[test]
+fn advanced_chmod_on_dirty_file_is_flushed() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    let ino = rt.block_on(async {
+        let (attr, fh) = vfs.create(ROOT_INODE, "run.sh", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"echo hi\n").await.unwrap();
+        vfs.setattr(attr.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        assert!(hub.take_batch_log().is_empty(), "dirty file waits for its flush batch");
+        vfs.release(fh).await.unwrap();
+        attr.ino
+    });
+    vfs.shutdown();
+
+    let logs = hub.take_batch_log();
+    assert!(
+        matches!(
+            single_op(&logs),
+            BatchOp::AddFile {
+                path,
+                mode: Some(0o100755),
+                ..
+            } if path == "run.sh"
+        ),
+        "expected single AddFile with chmodded mode, got {logs:?}"
+    );
+    assert!(!vfs.inode_table.read().unwrap().get(ino).unwrap().meta_dirty());
+}
+
+/// Advanced writes: chmod and utimens on clean files are queued and sent as
+/// `UpdateMetadata` in a single batch (and drained on shutdown).
+#[test]
+fn advanced_metadata_changes_on_clean_files_are_batched() {
+    let hub = MockHub::new();
+    hub.add_file("a.sh", 10, Some("h1"), None);
+    hub.add_file("b.txt", 10, Some("h2"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    let t = UNIX_EPOCH + Duration::new(1_710_000_000, 987_654_321);
+    let (ino_a, ino_b) = rt.block_on(async {
+        let a = vfs.lookup(ROOT_INODE, "a.sh").await.unwrap();
+        let b = vfs.lookup(ROOT_INODE, "b.txt").await.unwrap();
+        vfs.setattr(a.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        vfs.setattr(b.ino, None, None, None, None, None, Some(t)).await.unwrap();
+        assert!(hub.take_batch_log().is_empty(), "advanced mode batches metadata ops");
+        (a.ino, b.ino)
+    });
+    vfs.shutdown();
+
+    let logs = hub.take_batch_log();
+    assert_eq!(
+        logs.len(),
+        1,
+        "both metadata changes should flush in one batch: {logs:?}"
+    );
+    assert_eq!(logs[0].len(), 2, "expected 2 UpdateMetadata ops, got {:?}", logs[0]);
+    assert!(logs[0].iter().any(|op| matches!(
+        op,
+        BatchOp::UpdateMetadata { path, mode: Some(0o100755), mtime: None, .. } if path == "a.sh"
+    )));
+    assert!(logs[0].iter().any(|op| matches!(
+        op,
+        BatchOp::UpdateMetadata { path, mtime: Some(ms), mtime_nanos: Some(ns), mode: None }
+            if path == "b.txt" && sent_mtime(*ms, *ns) == t
+    )));
+    assert!(!vfs.inode_table.read().unwrap().get(ino_a).unwrap().meta_dirty());
+    assert!(!vfs.inode_table.read().unwrap().get(ino_b).unwrap().meta_dirty());
+}
+
+/// Advanced writes: rewriting a file with identical bytes still commits the
+/// updated mtime instead of skipping the Hub commit.
+#[test]
+fn advanced_identical_rewrite_commits_mtime() {
+    use std::sync::atomic::Ordering;
+
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let (attr, fh) = vfs.create(ROOT_INODE, "same.txt", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"hello").await.unwrap();
+        vfs.release(fh).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let first_logs = hub.take_batch_log();
+        assert_eq!(first_logs.len(), 1);
+
+        let hash = vfs
+            .inode_table
+            .read()
+            .unwrap()
+            .get(attr.ino)
+            .unwrap()
+            .xet_hash
+            .clone()
+            .unwrap();
+        let counter: u64 = hash.strip_prefix("mock_hash_").unwrap().parse().unwrap();
+        xet.next_hash.store(counter, Ordering::SeqCst);
+
+        // Rewrite identical bytes with a distinct mtime.
+        let fh2 = vfs.open(attr.ino, true, true, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh2, 0, b"hello").await.unwrap();
+        let new_mtime = UNIX_EPOCH + Duration::new(1_720_000_000, 111_222_333);
+        vfs.setattr(attr.ino, None, None, None, None, None, Some(new_mtime))
+            .await
+            .unwrap();
+        vfs.release(fh2).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::AddFile {
+                    path,
+                    mtime,
+                    mtime_nanos,
+                    ..
+                } if path == "same.txt" && sent_mtime(*mtime, *mtime_nanos) == new_mtime
+            ),
+            "identical rewrite with new mtime must commit AddFile, got {logs:?}"
+        );
+    });
+    vfs.shutdown();
+}
+
+/// Simple mode: a chmod that lands while a streaming close-time commit is
+/// awaiting `batch_operations` is followed up with `UpdateMetadata`.
+#[test]
+fn chmod_during_streaming_commit_is_followed_up() {
+    let hub = MockHub::new();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    hub.set_batch_barrier(barrier.clone());
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let (attr, fh) = vfs.create(ROOT_INODE, "race.sh", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"echo ok\n").await.unwrap();
+
+        let vfs_flush = vfs.clone();
+        let flushing = tokio::spawn(async move { vfs_flush.flush(attr.ino, fh, None).await });
+
+        // Wait until `streaming_commit` is parked inside `batch_operations`
+        // (after snapshotting mode=0o100644).
+        assert!(
+            wait_until(|| hub.batch_call_count() == 1).await,
+            "streaming_commit did not reach batch_operations"
+        );
+
+        // chmod arrives while streaming_commit holds the per-inode lock: it
+        // serializes right behind AddFile and sends UpdateMetadata once the
+        // file becomes clean.
+        let vfs_chmod = vfs.clone();
+        let chmodding = tokio::spawn(async move {
+            vfs_chmod
+                .setattr(attr.ino, None, Some(0o755), None, None, None, None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Let the first commit finish, and don't block the follow-up UpdateMetadata.
+        hub.clear_batch_barrier();
+        barrier.wait().await;
+        flushing.await.unwrap().unwrap();
+        chmodding.await.unwrap().unwrap();
+        vfs.release(fh).await.unwrap();
+
+        let logs = hub.take_batch_log();
+        assert_eq!(logs.len(), 2, "expected AddFile then UpdateMetadata, got {logs:?}");
+        assert!(matches!(
+            &logs[0][0],
+            BatchOp::AddFile {
+                path,
+                mode: Some(0o100644),
+                ..
+            } if path == "race.sh"
+        ));
+        assert!(matches!(
+            &logs[1][0],
+            BatchOp::UpdateMetadata {
+                path,
+                mode: Some(0o100755),
+                mtime: None,
+                ..
+            } if path == "race.sh"
+        ));
+        assert!(!vfs.inode_table.read().unwrap().get(attr.ino).unwrap().meta_dirty());
+    });
+}
+
+/// A stale listing, HEAD, poll, or live-follow report arriving while a local
+/// chmod is pending or within `RECENT_COMMIT_TTL` must not revert it.
+#[test]
+fn stale_remote_report_does_not_revert_a_local_chmod() {
+    let hub = MockHub::new();
+    hub.add_file("f.sh", 10, Some("h1"), None);
+    hub.set_mode("f.sh", Some(0o100644));
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "f.sh").await.unwrap();
+        assert_eq!(attr.perm, 0o644);
+
+        // Local chmod succeeds on Hub (MockHub's tree/HEAD still carry the stale 0644).
+        vfs.setattr(attr.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+
+        // Stale HEAD revalidation must not revert 0755 -> 0644.
+        assert_eq!(vfs.lookup(ROOT_INODE, "f.sh").await.unwrap().perm, 0o755);
+
+        // Stale directory re-list must not revert 0755 -> 0644.
+        vfs.inode_table.write().unwrap().invalidate_children(ROOT_INODE);
+        vfs.readdir(ROOT_INODE).await.unwrap();
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+
+        // Stale poll diff must not revert 0755 -> 0644.
+        let stale_tree = vec![crate::hub_api::TreeEntry {
+            path: "f.sh".to_string(),
+            entry_type: "file".to_string(),
+            size: Some(10),
+            xet_hash: Some("h1".to_string()),
+            oid: None,
+            mtime: None,
+            mtime_nanos: None,
+            mode: Some(0o100644),
+        }];
+        let polled = std::collections::HashSet::from(["".to_string()]);
+        VirtualFs::apply_poll_diff(
+            stale_tree,
+            &polled,
+            &vfs.inode_table,
+            &vfs.negative_cache,
+            &vfs.invalidator,
+        );
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+
+        // Stale live-follow echo (both Update and Add with same hash/size) must not revert.
+        let mut echo_update = follow_change("f.sh", FollowOp::Update);
+        echo_update.mode = Some(Some(0o100644));
+        VirtualFs::apply_follow_changes(&[echo_update], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+
+        let mut echo_add = follow_change("f.sh", FollowOp::Add);
+        echo_add.xet_hash = Some("h1".to_string());
+        echo_add.size = Some(10);
+        echo_add.mode = Some(Some(0o100644));
+        VirtualFs::apply_follow_changes(&[echo_add], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+    });
+}
+
+/// Advanced writes: renaming a clean file that has a queued chmod sends the
+/// new mode in the rename `AddFile` and clears `mode_dirty` so no redundant
+/// `UpdateMetadata` follows.
+#[test]
+fn rename_clean_meta_dirty_file_commits_metadata() {
+    let hub = MockHub::new();
+    hub.add_file("old.sh", 10, Some("h1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    let ino = rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "old.sh").await.unwrap();
+        vfs.setattr(attr.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        assert!(vfs.inode_table.read().unwrap().get(attr.ino).unwrap().mode_dirty);
+
+        vfs.rename(ROOT_INODE, "old.sh", ROOT_INODE, "new.sh", false)
+            .await
+            .unwrap();
+        assert!(
+            !vfs.inode_table.read().unwrap().get(attr.ino).unwrap().meta_dirty(),
+            "rename already committed the new mode"
+        );
+        attr.ino
+    });
+
+    let rename_logs = hub.take_batch_log();
+    assert_eq!(rename_logs.len(), 1);
+    assert!(matches!(
+        &rename_logs[0][0],
+        BatchOp::AddFile {
+            path,
+            mode: Some(0o100755),
+            ..
+        } if path == "new.sh"
+    ));
+
+    // Shutdown should not emit a redundant UpdateMetadata.
+    vfs.shutdown();
+    assert!(
+        hub.take_batch_log().is_empty(),
+        "no extra UpdateMetadata expected after rename already committed mode"
+    );
+    assert_eq!(vfs.getattr(ino).unwrap().perm, 0o755);
+    assert!(
+        vfs.inode_table.read().unwrap().get(ino).unwrap().mtime_stored,
+        "rename AddFile stored mtime on the Hub"
+    );
+}
+
+/// Failed simple-mode overwrite reverts `mode`, `mtime_stored`, and clears
+/// `mode_dirty`/`mtime_dirty` so the inode is not permanently held locally.
+#[test]
+fn revert_inode_clears_meta_dirty_and_restores_metadata() {
+    let hub = MockHub::new();
+    hub.add_file("f.txt", 5, Some("h1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "f.txt").await.unwrap();
+        let orig_mtime = attr.mtime;
+
+        let fh = vfs.open(attr.ino, true, true, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"boom!").await.unwrap();
+        vfs.setattr(attr.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+
+        // Flush + release's initial try + release's retry all fail -> release reverts inode.
+        hub.fail_next_batch(3);
+        assert!(vfs.flush(attr.ino, fh, None).await.is_err());
+        assert!(vfs.release(fh).await.is_err());
+
+        let inodes = vfs.inode_table.read().unwrap();
+        let entry = inodes.get(attr.ino).unwrap();
+        assert!(!entry.is_dirty());
+        assert!(!entry.meta_dirty(), "reverted inode must not stay meta_dirty");
+        assert!(!entry.mtime_stored, "mtime_stored must revert to pre-open state");
+        assert_eq!(entry.mtime, orig_mtime);
+        assert_eq!(entry.stored_mode(), None, "mode must revert to pre-open state");
+    });
+}
+
+/// Advanced writes: opening an existing 0-byte file with O_TRUNC and closing
+/// without writing still commits the updated mtime to the Hub.
+#[test]
+fn advanced_otrunc_empty_file_commits_mtime() {
+    use std::sync::atomic::Ordering;
+
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let (attr, fh) = vfs.create(ROOT_INODE, "empty.txt", 0o644, 0, 0, None).await.unwrap();
+        vfs.release(fh).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(hub.take_batch_log().len(), 1);
+
+        let hash = vfs
+            .inode_table
+            .read()
+            .unwrap()
+            .get(attr.ino)
+            .unwrap()
+            .xet_hash
+            .clone()
+            .unwrap();
+        let counter: u64 = hash.strip_prefix("mock_hash_").unwrap().parse().unwrap();
+        xet.next_hash.store(counter, Ordering::SeqCst);
+
+        let fh2 = vfs.open(attr.ino, true, true, None).await.unwrap();
+        let trunc_mtime = vfs.getattr(attr.ino).unwrap().mtime;
+        vfs.release(fh2).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let logs = hub.take_batch_log();
+        assert!(
+            matches!(
+                single_op(&logs),
+                BatchOp::AddFile { path, mtime, mtime_nanos, .. }
+                    if path == "empty.txt" && sent_mtime(*mtime, *mtime_nanos) == trunc_mtime
+            ),
+            "O_TRUNC on 0-byte file must commit new mtime, got {logs:?}"
+        );
+    });
+    vfs.shutdown();
+}
+
+/// Advanced writes: a permanent 404 on a clean file's `UpdateMetadata`
+/// (remotely deleted) does not abort content commits in the same flush batch
+/// and drops `meta_dirty` so future flushes and shutdown are not poisoned.
+#[test]
+fn flush_batch_isolates_missing_metadata_target() {
+    let hub = MockHub::new();
+    hub.add_file("gone.sh", 10, Some("h_gone"), None);
+    hub.add_file("good.sh", 10, Some("h_good"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let gone = vfs.lookup(ROOT_INODE, "gone.sh").await.unwrap();
+        let good = vfs.lookup(ROOT_INODE, "good.sh").await.unwrap();
+
+        // Queue a content write and two metadata-only updates in the same flush.
+        let (created, fh) = vfs.create(ROOT_INODE, "new.txt", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, created.ino, fh, 0, b"data").await.unwrap();
+        vfs.release(fh).await.unwrap();
+
+        vfs.setattr(gone.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        vfs.setattr(good.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let logs = hub.take_batch_log();
+        // Content and metadata are committed in separate batches.
+        assert_eq!(logs.len(), 2, "expected content batch then metadata batch: {logs:?}");
+        assert!(matches!(&logs[0][0], BatchOp::AddFile { path, .. } if path == "new.txt"));
+        assert_eq!(logs[1].len(), 2);
+
+        // Simulate a 404 on a 2-item metadata batch: combined batch fails with
+        // 404, first per-item retry fails with 404 (dropped cleanly), second succeeds.
+        hub.fail_next_batch_with_status(2, 404);
+        vfs.setattr(gone.ino, None, Some(0o700), None, None, None, None)
+            .await
+            .unwrap();
+        vfs.setattr(good.ino, None, Some(0o700), None, None, None, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let inodes = vfs.inode_table.read().unwrap();
+        assert!(
+            !inodes.get(gone.ino).unwrap().meta_dirty(),
+            "404 metadata update must drop meta_dirty instead of poisoning future flushes"
+        );
+        assert!(
+            !inodes.get(good.ino).unwrap().meta_dirty(),
+            "sibling metadata update must succeed via per-item fallback"
+        );
+    });
+    vfs.shutdown();
+    let logs = hub.take_batch_log();
+    assert_eq!(logs.len(), 1, "sibling UpdateMetadata should have succeeded: {logs:?}");
+    assert!(matches!(
+        &logs[0][0],
+        BatchOp::UpdateMetadata {
+            mode: Some(0o100700),
+            ..
+        }
+    ));
+}
+
+/// Simple mode: if a concurrent rename already committed the new mode while
+/// `send_metadata` was in flight, `send_metadata`'s failure must not roll the
+/// local inode back to the pre-chmod mode.
+#[test]
+fn simple_chmod_failure_does_not_clobber_concurrent_rename() {
+    let hub = MockHub::new();
+    hub.add_file("a.sh", 10, Some("h1"), None);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    hub.set_batch_barrier(barrier.clone());
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "a.sh").await.unwrap();
+        assert_eq!(attr.perm, 0o644);
+
+        let vfs_chmod = vfs.clone();
+        let chmodding = tokio::spawn(async move {
+            vfs_chmod
+                .setattr(attr.ino, None, Some(0o755), None, None, None, None)
+                .await
+        });
+
+        // Wait until send_metadata("a.sh") is parked inside batch_operations.
+        assert!(wait_until(|| hub.batch_call_count() == 1).await);
+
+        // Clear the barrier so rename's batch succeeds immediately, while
+        // chmod's parked batch will fail once released.
+        hub.clear_batch_barrier();
+        vfs.rename(ROOT_INODE, "a.sh", ROOT_INODE, "b.sh", false).await.unwrap();
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+
+        hub.fail_next_batch_with_status(1, 422);
+        barrier.wait().await;
+        assert!(chmodding.await.unwrap().is_err());
+
+        // Local inode must keep 0755 because rename already committed it to b.sh.
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+    });
+}
+
+/// Advanced writes: a 401 (expired token before `--token-file` rotation)
+/// must not drop `meta_dirty`; it records a flush error so the update retries.
+#[test]
+fn flush_batch_keeps_metadata_dirty_on_401() {
+    let hub = MockHub::new();
+    hub.add_file("a.sh", 10, Some("h1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "a.sh").await.unwrap();
+        hub.fail_next_batch_with_status(1, 401);
+        vfs.setattr(attr.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(
+            vfs.inode_table.read().unwrap().get(attr.ino).unwrap().meta_dirty(),
+            "401 must keep meta_dirty for retry after token rotation"
+        );
+    });
+    // Shutdown drains the pending metadata update now that 401 cleared.
+    vfs.shutdown();
+    let logs = hub.take_batch_log();
+    assert!(
+        matches!(
+            single_op(&logs),
+            BatchOp::UpdateMetadata {
+                path,
+                mode: Some(0o100755),
+                ..
+            } if path == "a.sh"
+        ),
+        "expected retried UpdateMetadata on shutdown, got {logs:?}"
+    );
 }

@@ -211,6 +211,17 @@ pub enum BatchOp {
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
     },
+    /// Changes only the given fields of an existing file (content untouched).
+    #[serde(rename_all = "camelCase")]
+    UpdateMetadata {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mtime: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mtime_nanos: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+    },
     #[serde(rename_all = "camelCase")]
     DeleteFile { path: String },
 }
@@ -234,9 +245,19 @@ impl BatchOp {
         }
     }
 
+    pub fn update_metadata(path: String, mtime: Option<SystemTime>, mode: Option<u32>) -> Self {
+        let mtime = mtime.map(batch_mtime);
+        Self::UpdateMetadata {
+            path,
+            mtime: mtime.map(|(ms, _)| ms),
+            mtime_nanos: mtime.map(|(_, ns)| ns),
+            mode,
+        }
+    }
+
     fn path_mut(&mut self) -> &mut String {
         match self {
-            Self::AddFile { path, .. } | Self::DeleteFile { path } => path,
+            Self::AddFile { path, .. } | Self::UpdateMetadata { path, .. } | Self::DeleteFile { path } => path,
         }
     }
 }
@@ -1424,6 +1445,24 @@ mod tests {
         let op = BatchOp::add_file("plain".to_string(), "h".to_string(), mtime, None);
         let parsed: serde_json::Value = serde_json::to_value(&op).unwrap();
         assert!(parsed.get("mode").is_none(), "no stored mode -> omitted");
+    }
+
+    #[test]
+    fn test_batch_op_update_metadata_serialization() {
+        let op = BatchOp::update_metadata("a.sh".to_string(), None, Some(0o100700));
+        let parsed: serde_json::Value = serde_json::to_value(&op).unwrap();
+        assert_eq!(parsed["type"], "updateMetadata");
+        assert_eq!(parsed["path"], "a.sh");
+        assert_eq!(parsed["mode"], 0o100700);
+        assert!(parsed.get("mtime").is_none());
+        assert!(parsed.get("mtimeNanos").is_none());
+        assert!(parsed.get("xetHash").is_none());
+
+        let op = BatchOp::update_metadata("a.sh".to_string(), Some(UNIX_EPOCH + Duration::from_millis(5)), None);
+        let parsed: serde_json::Value = serde_json::to_value(&op).unwrap();
+        assert_eq!(parsed["mtime"], 5);
+        assert_eq!(parsed["mtimeNanos"], 0);
+        assert!(parsed.get("mode").is_none());
     }
 
     #[test]
