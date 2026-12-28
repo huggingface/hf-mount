@@ -213,13 +213,7 @@ async fn test_xfstests_generic() {
     );
 
     // Create mount wrapper for xfstests remount
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("hf-mount-fuse");
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_hf-mount-fuse"));
     // SAFETY: single-threaded test, no concurrent env access
     unsafe { std::env::set_var("HF_XFSTESTS_BUCKET", &guard.bucket_id) };
     create_mount_wrapper(&binary);

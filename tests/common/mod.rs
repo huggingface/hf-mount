@@ -329,7 +329,7 @@ fn spawn_mount_bucket(
 ) -> Child {
     let token = std::env::var("HF_TOKEN").unwrap();
 
-    let binary = bin_path("hf-mount-fuse");
+    let binary = env!("CARGO_BIN_EXE_hf-mount-fuse");
 
     eprintln!("Mounting with binary: {:?}", binary);
 
@@ -371,7 +371,7 @@ fn spawn_mount_bucket(
 pub fn mount_repo(repo_id: &str, mount_point: &str, cache_dir: &str, extra_args: &[&str]) -> Child {
     let token = std::env::var("HF_TOKEN").ok();
 
-    let binary = bin_path("hf-mount-fuse");
+    let binary = env!("CARGO_BIN_EXE_hf-mount-fuse");
 
     eprintln!("Mounting repo with binary: {:?}", binary);
 
@@ -417,13 +417,6 @@ pub fn nfs_mount_point(slug: &str) -> String {
     }
 }
 
-/// Path of a binary of this crate, next to the test binary's `deps/` dir.
-fn bin_path(name: &str) -> std::path::PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().parent().unwrap();
-    dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
-}
-
 pub fn mount_bucket_nfs(bucket_id: &str, mount_point: &str, cache_dir: &str, extra_args: &[&str]) -> Child {
     mount_nfs("bucket", bucket_id, mount_point, cache_dir, extra_args)
 }
@@ -435,13 +428,12 @@ pub fn mount_repo_nfs(repo_id: &str, mount_point: &str, cache_dir: &str, extra_a
 
 fn mount_nfs(source_kind: &str, source_id: &str, mount_point: &str, cache_dir: &str, extra_args: &[&str]) -> Child {
     let token = std::env::var("HF_TOKEN").ok();
-    let binary = bin_path("hf-mount-nfs");
+    let binary = env!(
+        "CARGO_BIN_EXE_hf-mount-nfs",
+        "hf-mount-nfs binary not found, run cargo build --features nfs --bin hf-mount-nfs first"
+    );
 
     eprintln!("Mounting NFS with binary: {:?}", binary);
-
-    if !binary.exists() {
-        panic!("hf-mount-nfs binary not found, run cargo build --features nfs --bin hf-mount-nfs first");
-    }
 
     // Drive-letter targets on Windows aren't a directory and must not be created.
     #[cfg(unix)]
