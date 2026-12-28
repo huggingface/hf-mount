@@ -210,8 +210,8 @@ pub struct InodeEntry {
     /// via the `add_child` / `remove_child_*` helpers so a directory with
     /// thousands of entries doesn't pay O(N) on every dentry probe.
     pub child_index: HashMap<Arc<str>, u64>,
-    /// Old remote paths that should be deleted on next flush (set by rename of dirty files).
-    pub pending_deletes: Vec<String>,
+    /// Old remote `(path, if_match)` pairs that should be deleted on next flush (set by rename of dirty files).
+    pub pending_deletes: Vec<(String, Option<String>)>,
     /// When this inode's metadata was last validated against the remote (via HEAD).
     /// Used to avoid redundant HEAD requests within the revalidation TTL.
     pub last_revalidated: Option<Instant>,
@@ -1412,7 +1412,7 @@ mod tests {
         );
         let entry = table.get_mut(ino).unwrap();
         entry.set_dirty();
-        entry.pending_deletes.push("old_path".to_string());
+        entry.pending_deletes.push(("old_path".to_string(), None));
         let snap = entry.dirty_generation;
 
         entry.apply_commit("new_hash", 200, snap);
@@ -1499,7 +1499,9 @@ mod tests {
         );
         let entry = table.get_mut(ino).unwrap();
         entry.set_dirty(); // gen=1
-        entry.pending_deletes.push("old_path".to_string());
+        entry
+            .pending_deletes
+            .push(("old_path".to_string(), Some("old_hash".to_string())));
         entry.set_dirty(); // gen=2 (simulates concurrent writer)
 
         entry.apply_commit("new_hash", 200, 1); // stale snapshot
@@ -1946,9 +1948,12 @@ mod tests {
             .get_mut(ino)
             .unwrap()
             .pending_deletes
-            .push("old_path.txt".to_string());
+            .push(("old_path.txt".to_string(), Some("hash".to_string())));
 
-        assert_eq!(table.get(ino).unwrap().pending_deletes, vec!["old_path.txt"]);
+        assert_eq!(
+            table.get(ino).unwrap().pending_deletes,
+            vec![("old_path.txt".to_string(), Some("hash".to_string()))]
+        );
 
         // Clear after flush
         table.get_mut(ino).unwrap().pending_deletes.clear();
@@ -2724,7 +2729,11 @@ mod tests {
             0,
             0,
         );
-        table.get_mut(ino).unwrap().pending_deletes.push("old_path".to_string());
+        table
+            .get_mut(ino)
+            .unwrap()
+            .pending_deletes
+            .push(("old_path".to_string(), None));
 
         assert!(!table.evict_if_safe(ino));
         assert!(table.get(ino).is_some());

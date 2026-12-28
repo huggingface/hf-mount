@@ -222,6 +222,8 @@ async fn test_fuse_remote_dir_appears_after_listing() {
             mtime_nanos: 0,
             content_type: None,
             mode: None,
+            if_match: None,
+            if_none_match: None,
         }])
         .await
         .expect("batch add failed");

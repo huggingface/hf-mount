@@ -213,6 +213,8 @@ async fn test_fio_compare() {
             mtime_nanos: 0,
             content_type: None,
             mode: None,
+            if_match: None,
+            if_none_match: None,
         });
     }
 

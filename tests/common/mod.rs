@@ -110,6 +110,8 @@ pub async fn setup_bucket_with_file(test_name: &str, filename: &str, content: &[
             mtime_nanos: 0,
             content_type: None,
             mode: None,
+            if_match: None,
+            if_none_match: None,
         }])
         .await
         .expect("batch add failed");
@@ -144,6 +146,8 @@ pub async fn seed_big_dir_with_target(
             mtime_nanos: 0,
             content_type: None,
             mode: None,
+            if_match: None,
+            if_none_match: None,
         });
     }
     let target_path = tmp_dir.join("target.txt");
@@ -156,6 +160,8 @@ pub async fn seed_big_dir_with_target(
         mtime_nanos: 0,
         content_type: None,
         mode: None,
+        if_match: None,
+        if_none_match: None,
     });
     hub.batch_operations(&ops).await.expect("batch add failed");
     std::fs::remove_dir_all(&tmp_dir).ok();
@@ -179,6 +185,8 @@ pub async fn seed_deep_tree(hub: &Arc<hf_mount::hub_api::HubApiClient>, tmp_dir_
         mtime_nanos: 0,
         content_type: None,
         mode: None,
+        if_match: None,
+        if_none_match: None,
     }])
     .await
     .expect("batch add failed");
@@ -725,6 +733,8 @@ pub async fn seed_parallel_read_files(
             mtime_nanos: 0,
             content_type: None,
             mode: None,
+            if_match: None,
+            if_none_match: None,
         })
         .collect();
     hub.batch_operations(&ops).await.expect("batch add failed");
