@@ -4365,13 +4365,20 @@ impl VirtualFs {
             if result.is_ok() {
                 entry.committed_metadata(mtime, mode.map(Some));
             } else {
-                // Roll back atomically under the same write lock so we never
-                // report a mode/mtime the Hub rejected.
+                // Roll back only fields still dirty (a concurrent rename may
+                // already have committed them via AddFile and cleared the
+                // dirty flags).
+                let rollback_mode = mode.is_some() && entry.mode_dirty;
+                let rollback_mtime = mtime.is_some() && entry.mtime_dirty;
                 entry.clear_meta_dirty(mtime, mode);
-                entry.mode = previous.0;
-                entry.stored_file_type = previous.1;
-                entry.mtime = previous.2;
-                entry.mtime_stored = previous.3;
+                if rollback_mode {
+                    entry.mode = previous.0;
+                    entry.stored_file_type = previous.1;
+                }
+                if rollback_mtime {
+                    entry.mtime = previous.2;
+                    entry.mtime_stored = previous.3;
+                }
             }
         }
         result.map_err(|e| {

@@ -8595,3 +8595,82 @@ fn flush_batch_isolates_missing_metadata_target() {
         }
     ));
 }
+
+/// Simple mode: if a concurrent rename already committed the new mode while
+/// `send_metadata` was in flight, `send_metadata`'s failure must not roll the
+/// local inode back to the pre-chmod mode.
+#[test]
+fn simple_chmod_failure_does_not_clobber_concurrent_rename() {
+    let hub = MockHub::new();
+    hub.add_file("a.sh", 10, Some("h1"), None);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    hub.set_batch_barrier(barrier.clone());
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "a.sh").await.unwrap();
+        assert_eq!(attr.perm, 0o644);
+
+        let vfs_chmod = vfs.clone();
+        let chmodding = tokio::spawn(async move {
+            vfs_chmod
+                .setattr(attr.ino, None, Some(0o755), None, None, None, None)
+                .await
+        });
+
+        // Wait until send_metadata("a.sh") is parked inside batch_operations.
+        assert!(wait_until(|| hub.batch_call_count() == 1).await);
+
+        // Clear the barrier so rename's batch succeeds immediately, while
+        // chmod's parked batch will fail once released.
+        hub.clear_batch_barrier();
+        vfs.rename(ROOT_INODE, "a.sh", ROOT_INODE, "b.sh", false).await.unwrap();
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+
+        hub.fail_next_batch_with_status(1, 422);
+        barrier.wait().await;
+        assert!(chmodding.await.unwrap().is_err());
+
+        // Local inode must keep 0755 because rename already committed it to b.sh.
+        assert_eq!(vfs.getattr(attr.ino).unwrap().perm, 0o755);
+    });
+}
+
+/// Advanced writes: a 401 (expired token before `--token-file` rotation)
+/// must not drop `meta_dirty`; it records a flush error so the update retries.
+#[test]
+fn flush_batch_keeps_metadata_dirty_on_401() {
+    let hub = MockHub::new();
+    hub.add_file("a.sh", 10, Some("h1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+    rt.block_on(async {
+        let attr = vfs.lookup(ROOT_INODE, "a.sh").await.unwrap();
+        hub.fail_next_batch_with_status(1, 401);
+        vfs.setattr(attr.ino, None, Some(0o755), None, None, None, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(
+            vfs.inode_table.read().unwrap().get(attr.ino).unwrap().meta_dirty(),
+            "401 must keep meta_dirty for retry after token rotation"
+        );
+    });
+    // Shutdown drains the pending metadata update now that 401 cleared.
+    vfs.shutdown();
+    let logs = hub.take_batch_log();
+    assert!(
+        matches!(
+            single_op(&logs),
+            BatchOp::UpdateMetadata {
+                path,
+                mode: Some(0o100755),
+                ..
+            } if path == "a.sh"
+        ),
+        "expected retried UpdateMetadata on shutdown, got {logs:?}"
+    );
+}

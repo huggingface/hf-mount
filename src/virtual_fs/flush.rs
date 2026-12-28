@@ -654,11 +654,11 @@ async fn flush_batch(
     }
 }
 
-/// Returns true for permanent 4xx Hub errors (e.g. 404 when a clean file was
-/// deleted or renamed remotely before its metadata update flushed).
+/// Returns true for permanent path/payload rejections (400/404/422, e.g. when
+/// a clean file was deleted or renamed remotely before its metadata update
+/// flushed). Auth errors (401/403) are excluded so token rotation can recover.
 fn is_permanent_client_error(e: &Error) -> bool {
-    e.status()
-        .is_some_and(|s| (400..500).contains(&s) && !matches!(s, 408 | 429))
+    matches!(e.status(), Some(400 | 404 | 422))
 }
 
 async fn flush_metadata_items(
