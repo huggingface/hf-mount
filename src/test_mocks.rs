@@ -841,7 +841,7 @@ fn fresh_test_dir(prefix: &str) -> std::path::PathBuf {
 /// Build a VirtualFs for testing. Must be called from a sync context
 /// (not inside #[tokio::test]) because VirtualFs::new() calls block_on internally.
 pub fn make_test_vfs(
-    hub: Arc<MockHub>,
+    hub: Arc<dyn HubOps>,
     xet: Arc<MockXet>,
     opts: TestOpts,
     runtime: &tokio::runtime::Runtime,

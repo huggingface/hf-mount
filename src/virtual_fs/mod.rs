@@ -72,6 +72,10 @@ const NEG_CACHE_CAPACITY: usize = 1_000;
 const INVAL_BATCH_SIZE: usize = 64;
 const INVAL_BATCH_PAUSE: Duration = Duration::from_millis(10);
 
+/// How long a read-only open waits for a streaming commit: covers a commit
+/// resent until refused in flush() and again in release() (about 10 s).
+const READ_COMMIT_WAIT: Duration = Duration::from_secs(15);
+
 /// What to drop when invalidating a cached inode.
 ///
 /// `Pages` issues a full kernel page-cache invalidation (`inval_inode` with a
@@ -1352,6 +1356,32 @@ impl VirtualFs {
         Ok(())
     }
 
+    /// Make a read-only open wait for the streaming commit in progress on this
+    /// inode, whose bytes are not readable until it lands.
+    ///
+    /// A writer that only deferred its commit still holds the file open, for
+    /// any length of time (`cmd > log` while `log` is read): no wait. The wait
+    /// is bounded because a failed flush() is retried by a release() that needs
+    /// a FUSE thread, and waiting opens may hold them all.
+    async fn await_commit_before_read(&self, ino: u64) -> VirtualFsResult<()> {
+        let still_writing = self.streaming_channel_for(ino).is_some_and(|channel| {
+            matches!(
+                &*channel.state.lock().expect("state poisoned"),
+                CommitState::Writing | CommitState::Deferred
+            )
+        });
+        if still_writing {
+            return Ok(());
+        }
+        match tokio::time::timeout(READ_COMMIT_WAIT, self.await_pending_commit(ino)).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn!("open: commit of ino={} still pending after {:?}", ino, READ_COMMIT_WAIT);
+                Err(libc::EAGAIN)
+            }
+        }
+    }
+
     /// Set up a new streaming writer + channel. Returns (file_handle, channel).
     /// Used by both create() and open(O_TRUNC) in simple mode.
     async fn setup_streaming_writer(
@@ -1999,6 +2029,10 @@ impl VirtualFs {
 
         if writable && self.read_only {
             return Err(libc::EROFS);
+        }
+
+        if !writable {
+            self.await_commit_before_read(ino).await?;
         }
 
         let file_entry = self.get_file_entry(ino)?;
