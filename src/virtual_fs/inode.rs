@@ -143,6 +143,9 @@ pub struct InodeEntry {
     /// `S_IFLNK` preserved until symlink support lands) when `mode` is the
     /// file's own stored mode rather than the mount-wide `--file-mode`.
     pub stored_file_type: u32,
+    /// True when `mode` was set through this mount (create, chmod, overlay
+    /// file) rather than read from the Hub: reported as is, see `make_vfs_attr`.
+    pub mode_set_locally: bool,
     pub uid: u32,
     pub gid: u32,
     pub atime: SystemTime,
@@ -253,20 +256,27 @@ impl InodeEntry {
     /// Apply a stored remote `st_mode` (`None`: the file has none and falls
     /// back to `--file-mode`). Preserves remote `S_IFMT` bits (such as
     /// `S_IFLNK` written by another client) so renames/links don't overwrite
-    /// them with `S_IFREG`.
+    /// them with `S_IFREG`. Unchanged permission bits keep
+    /// `mode_set_locally`: the Hub reports this mount's own commits back.
     pub fn set_stored_mode(&mut self, mode: Option<u32>) {
         match normalize_stored_mode(mode) {
             Some(m) => {
+                let perm = (m & STORED_PERM_MASK) as u16;
+                self.mode_set_locally &= self.mode & STORED_PERM_MASK as u16 == perm;
                 self.stored_file_type = m & S_IFMT;
-                self.mode = (m & STORED_PERM_MASK) as u16;
+                self.mode = perm;
             }
-            None => self.stored_file_type = 0,
+            None => {
+                self.stored_file_type = 0;
+                self.mode_set_locally = false;
+            }
         }
     }
 
-    /// Mark `self.mode` as the file's own mode (defaulting file-type bits to
-    /// `S_IFREG` if none were stored yet).
+    /// Mark `self.mode` as the file's own mode, set through this mount
+    /// (defaulting file-type bits to `S_IFREG` if none were stored yet).
     pub fn mark_mode_stored(&mut self) {
+        self.mode_set_locally = true;
         if self.stored_file_type == 0 {
             self.stored_file_type = S_IFREG;
         }
@@ -410,6 +420,7 @@ impl InodeTable {
             mtime: UNIX_EPOCH,
             mode: 0o755,
             stored_file_type: 0,
+            mode_set_locally: false,
             uid: 0,
             gid: 0,
             atime: UNIX_EPOCH,
@@ -752,6 +763,7 @@ impl InodeTable {
             mtime,
             mode,
             stored_file_type: 0,
+            mode_set_locally: false,
             uid,
             gid,
             atime: mtime,

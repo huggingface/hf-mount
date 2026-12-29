@@ -7619,8 +7619,8 @@ fn sent_mtime(ms: u64, nanos: u32) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms) + Duration::from_nanos(nanos.into())
 }
 
-/// A stored mode replaces `--file-mode` (listing and HEAD paths); read-only
-/// mounts strip the write bits and keep every file readable.
+/// A stored mode replaces the default file mode (listing and HEAD paths) and
+/// stays readable by all; read-only mounts strip the write bits.
 #[test]
 fn stored_mode_overrides_file_mode() {
     let hub = MockHub::new();
@@ -7637,7 +7637,7 @@ fn stored_mode_overrides_file_mode() {
         assert_eq!(vfs.lookup(ROOT_INODE, "plain.txt").await.unwrap().perm, 0o644);
         // Point lookup under an unloaded subdir goes through HEAD (`X-File-Mode`).
         let sub = vfs.lookup(ROOT_INODE, "sub").await.unwrap();
-        assert_eq!(vfs.lookup(sub.ino, "secret").await.unwrap().perm, 0o600);
+        assert_eq!(vfs.lookup(sub.ino, "secret").await.unwrap().perm, 0o644);
     });
 
     let rt_ro = new_runtime();
@@ -7655,6 +7655,85 @@ fn stored_mode_overrides_file_mode() {
         assert_eq!(vfs_ro.lookup(ROOT_INODE, "plain.txt").await.unwrap().perm, 0o444);
         let sub = vfs_ro.lookup(ROOT_INODE, "sub").await.unwrap();
         assert_eq!(vfs_ro.lookup(sub.ino, "secret").await.unwrap().perm, 0o444);
+    });
+}
+
+/// A passed `--file-mode` replaces the default read floor: 0600 keeps a
+/// private stored mode private, 0666 opens it.
+#[test]
+fn explicit_file_mode_replaces_read_floor() {
+    for (file_mode, expected) in [(0o600, 0o600), (0o666, 0o666)] {
+        let hub = MockHub::new();
+        hub.add_file("secret", 10, Some("h1"), None);
+        hub.set_mode("secret", Some(0o100600));
+        let rt = new_runtime();
+        let vfs = make_test_vfs(
+            hub,
+            MockXet::new(),
+            TestOpts {
+                file_mode: Some(file_mode),
+                ..Default::default()
+            },
+            &rt,
+        );
+        rt.block_on(async {
+            assert_eq!(vfs.lookup(ROOT_INODE, "secret").await.unwrap().perm, expected);
+        });
+    }
+}
+
+/// chmod is reported as is, also once the Hub reports the same mode back; a
+/// different remote mode gets the read floor again. The floor is never stored.
+#[test]
+fn local_chmod_is_exact_until_remote_mode_changes() {
+    let hub = MockHub::new();
+    hub.add_file("secret", 10, Some("h1"), None);
+    hub.set_mode("secret", Some(0o100600));
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let ino = vfs.lookup(ROOT_INODE, "secret").await.unwrap().ino;
+        let stored = || vfs.inode_table.read().unwrap().get(ino).unwrap().stored_mode();
+        let remote_mode = |mode| {
+            let mut change = follow_change("secret", FollowOp::Update);
+            change.mode = Some(Some(mode));
+            VirtualFs::apply_follow_changes(&[change], &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        };
+        assert_eq!(vfs.getattr(ino).unwrap().perm, 0o644);
+        assert_eq!(stored(), Some(0o100600));
+
+        let chmodded = vfs
+            .setattr(ino, None, Some(0o600), None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(chmodded.perm, 0o600);
+        remote_mode(0o100600);
+        assert_eq!(vfs.getattr(ino).unwrap().perm, 0o600);
+
+        remote_mode(0o100640);
+        assert_eq!(vfs.getattr(ino).unwrap().perm, 0o644);
+        assert_eq!(stored(), Some(0o100640));
+    });
+}
+
+/// Overlay mounts: a remote file stored as 0600 is readable by all, a local
+/// one keeps its mode.
+#[test]
+fn overlay_read_floor_only_on_remote_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hub = MockHub::new();
+    hub.add_file("remote", 10, Some("h1"), None);
+    hub.set_mode("remote", Some(0o100600));
+    let overlay_root = fresh_overlay_dir("readfloor");
+    std::fs::write(overlay_root.join("local"), b"x").unwrap();
+    std::fs::set_permissions(overlay_root.join("local"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let t = make_overlay_test_vfs_with_root(hub, MockXet::new(), overlay_root);
+
+    t.runtime.block_on(async {
+        assert_eq!(t.vfs.lookup(ROOT_INODE, "remote").await.unwrap().perm, 0o644);
+        assert_eq!(t.vfs.lookup(ROOT_INODE, "local").await.unwrap().perm, 0o600);
     });
 }
 
@@ -7971,7 +8050,8 @@ fn link_keeps_source_mtime_and_mode() {
         vfs.inode_table.write().unwrap().get_mut(src.ino).unwrap().mtime = src_mtime;
 
         let alias = vfs.link(src.ino, ROOT_INODE, "alias.sh").await.unwrap();
-        assert_eq!(alias.perm, 0o750);
+        assert_eq!(alias.perm, src.perm);
+        assert_eq!(alias.perm, 0o754, "stored 0750 plus the read floor");
         assert_eq!(alias.mtime, src_mtime);
 
         let logs = hub.take_batch_log();

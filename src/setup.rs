@@ -144,7 +144,8 @@ pub struct MountOptions {
 
     /// Permission bits (octal) reported for files without a stored mode
     /// (default 0644). When passed, also added to every file's own mode, so
-    /// e.g. 0666 keeps all files writable by any local user.
+    /// e.g. 0666 keeps all files writable by any local user. Without it, files
+    /// whose mode comes from the Hub stay readable by all; 0600 turns that off.
     #[arg(long, value_parser = parse_mode)]
     pub file_mode: Option<u16>,
 
