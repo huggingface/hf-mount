@@ -794,11 +794,12 @@ impl VirtualFs {
 
     fn make_vfs_attr(&self, entry: &InodeEntry) -> VirtualFsAttr {
         // A file's own (stored) mode wins over the `--file-mode` default, plus
-        // the bits of an explicit `--file-mode`; read-only mounts still strip
-        // the write bits.
+        // the bits of an explicit `--file-mode`. Read-only mounts strip the
+        // write bits and keep every file readable: a file stored as 0600 (e.g.
+        // by `mkstemp`) must not lock out users other than the mount owner.
         let perm = match (entry.kind, entry.stored_perm()) {
             (InodeKind::Symlink, _) => 0o777,
-            (InodeKind::File, Some(perm)) if self.read_only => perm & !0o222,
+            (InodeKind::File, Some(perm)) if self.read_only => (perm & !0o222) | 0o444,
             (InodeKind::File, None) if self.read_only => 0o444,
             (InodeKind::File, perm) => perm.unwrap_or(self.file_mode) | self.file_mode_floor,
             (InodeKind::Directory, _) if self.read_only => 0o555,

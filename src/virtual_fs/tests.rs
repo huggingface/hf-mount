@@ -7620,7 +7620,7 @@ fn sent_mtime(ms: u64, nanos: u32) -> SystemTime {
 }
 
 /// A stored mode replaces `--file-mode` (listing and HEAD paths); read-only
-/// mounts still strip the write bits.
+/// mounts strip the write bits and keep every file readable.
 #[test]
 fn stored_mode_overrides_file_mode() {
     let hub = MockHub::new();
@@ -7654,7 +7654,7 @@ fn stored_mode_overrides_file_mode() {
         assert_eq!(vfs_ro.lookup(ROOT_INODE, "run.sh").await.unwrap().perm, 0o555);
         assert_eq!(vfs_ro.lookup(ROOT_INODE, "plain.txt").await.unwrap().perm, 0o444);
         let sub = vfs_ro.lookup(ROOT_INODE, "sub").await.unwrap();
-        assert_eq!(vfs_ro.lookup(sub.ino, "secret").await.unwrap().perm, 0o400);
+        assert_eq!(vfs_ro.lookup(sub.ino, "secret").await.unwrap().perm, 0o444);
     });
 }
 
