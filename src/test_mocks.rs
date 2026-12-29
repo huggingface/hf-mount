@@ -23,8 +23,8 @@ pub struct MockHub {
     pub batch_log: Mutex<Vec<Vec<BatchOp>>>,
     batch_fail_count: AtomicU32,
     batch_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
-    /// HTTP status for the next list_tree failure.
-    list_tree_fail_status: Mutex<Option<u16>>,
+    /// Scripted results for list_tree. Ok(()) serves the actual listing.
+    pub list_tree_results: Mutex<VecDeque<Result<()>>>,
     /// HTTP status for the next head_file failure (used with head_fail).
     head_fail_status: Mutex<Option<u16>>,
     head_fail: AtomicBool,
@@ -61,7 +61,7 @@ impl MockHub {
             batch_log: Mutex::new(Vec::new()),
             batch_fail_count: AtomicU32::new(0),
             batch_barrier: Mutex::new(None),
-            list_tree_fail_status: Mutex::new(None),
+            list_tree_results: Mutex::new(VecDeque::new()),
             head_fail_status: Mutex::new(None),
             head_fail: AtomicBool::new(false),
             download_fail: AtomicBool::new(false),
@@ -167,7 +167,10 @@ impl MockHub {
     /// Make the next list_tree call fail with the given HTTP status (e.g.
     /// 429 to simulate rate limiting after client-side retries).
     pub fn fail_next_list_tree_with_status(&self, status: u16) {
-        *self.list_tree_fail_status.lock().unwrap() = Some(status);
+        self.list_tree_results
+            .lock()
+            .unwrap()
+            .push_back(Err(Error::hub_status(status, "mock list_tree failure")));
     }
 
     pub fn list_tree_call_count(&self) -> u32 {
@@ -242,8 +245,8 @@ fn mock_error(status: Option<u16>, msg: &str) -> Error {
 impl HubOps for MockHub {
     async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>> {
         self.list_tree_calls.fetch_add(1, Ordering::SeqCst);
-        if let Some(status) = self.list_tree_fail_status.lock().unwrap().take() {
-            return Err(Error::hub_status(status, "mock list_tree failure"));
+        if let Some(result) = self.list_tree_results.lock().unwrap().pop_front() {
+            result?;
         }
         let tree = self.tree.lock().unwrap();
         let prefix_slash = if prefix.is_empty() {

@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use futures::stream::{self, StreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 use tracing::{debug, info, warn};
 
 use crate::error::Error;
@@ -132,7 +132,7 @@ fn invalidate_vanished_dir_parents(
 pub(super) struct PollRound {
     /// A listing failed with a status the caller should back off on
     /// (401/transient).
-    pub saw_backoff_status: bool,
+    pub backoff_error: Option<Error>,
     /// Every loaded prefix was listed or confirmed deleted, so the inode
     /// table now mirrors the remote for the directories it has loaded.
     pub complete: bool,
@@ -143,6 +143,14 @@ pub(super) struct PollRound {
 /// rate only makes things worse.
 fn should_back_off(e: &Error) -> bool {
     matches!(e.status(), Some(401)) || e.is_transient()
+}
+
+/// A rate limit sets a lower bound on the next poll, even with a short poll interval.
+fn poll_delay(delay: Duration, error: &Error) -> Duration {
+    if error.status() == Some(429) {
+        return delay.max(error.retry_after().unwrap_or_default());
+    }
+    delay
 }
 
 impl super::VirtualFs {
@@ -165,7 +173,18 @@ impl super::VirtualFs {
     ) {
         // None forces a full fan-out next round; primed with an initial probe so
         // a freshly mounted source doesn't redundantly re-list once.
-        let mut last_revision: Option<String> = hub_client.probe_revision().await.ok();
+        let mut last_revision = match hub_client.probe_revision().await {
+            Ok(rev) => Some(rev),
+            Err(e) => {
+                if e.status() == Some(429)
+                    && let Some(delay) = e.retry_after()
+                {
+                    warn!("Initial revision probe saw {e}; waiting {delay:?}");
+                    tokio::time::sleep(delay).await;
+                }
+                None
+            }
+        };
 
         // Prefer the Hub's bucket live-follow SSE feed: while the stream is
         // healthy, per-file changes are applied as they happen and the
@@ -199,8 +218,10 @@ impl super::VirtualFs {
         // Slows the rounds down while the Hub keeps failing (401 or transient
         // statuses); reset as soon as we see a successful round.
         let mut backoff = Backoff::new(interval);
+        let mut delay = interval;
         loop {
-            tokio::time::sleep(backoff.delay()).await;
+            tokio::time::sleep(delay).await;
+            delay = interval;
 
             match hub_client.probe_revision().await {
                 Ok(rev) => {
@@ -222,11 +243,8 @@ impl super::VirtualFs {
                 Err(e) => {
                     if should_back_off(&e) {
                         backoff.next();
-                        warn!(
-                            "Revision probe saw {}; backing off next poll to {:?}",
-                            e,
-                            backoff.delay()
-                        );
+                        delay = poll_delay(backoff.delay(), &e);
+                        warn!("Revision probe saw {e}; backing off next poll to {delay:?}");
                         continue;
                     }
                     warn!("Revision probe failed, falling back to full poll: {e}");
@@ -235,12 +253,14 @@ impl super::VirtualFs {
 
             let round =
                 Self::poll_round(&hub_client, &inodes, &negative_cache, &invalidator, listing_concurrency).await;
-            if round.saw_backoff_status {
+            if let Some(e) = round.backoff_error {
+                if e.status() == Some(429) {
+                    // Retry the skipped prefixes even if the revision hasn't moved.
+                    last_revision = None;
+                }
                 backoff.next();
-                warn!(
-                    "Remote poll saw 401/transient failures; backing off next poll to {:?}",
-                    backoff.delay()
-                );
+                delay = poll_delay(backoff.delay(), &e);
+                warn!("Remote poll saw {e}; backing off next poll to {delay:?}");
             } else if backoff.is_backing_off() {
                 info!("Remote poll recovered, resetting backoff");
                 backoff.reset();
@@ -260,34 +280,63 @@ impl super::VirtualFs {
         // Only poll directories the user has actually visited (children_loaded).
         // This avoids fetching the entire tree for large repos where most
         // directories have never been accessed.
-        let prefixes = inodes.read().expect("inodes poisoned").loaded_dir_prefixes();
-        // buffer_unordered yields out of order, so carry the prefix alongside the result.
-        let results: Vec<(String, _)> = stream::iter(prefixes)
-            .map(|prefix| {
-                let client = hub_client.clone();
-                async move {
-                    let result = client.list_tree(&prefix).await;
-                    (prefix, result)
-                }
-            })
-            .buffer_unordered(listing_concurrency)
-            .collect()
-            .await;
+        let mut pending = VecDeque::from(inodes.read().expect("inodes poisoned").loaded_dir_prefixes());
+        let mut in_flight = FuturesUnordered::new();
         let mut all_entries = Vec::new();
         let mut polled_prefixes = HashSet::new();
         let mut failed_prefixes = Vec::new();
-        let mut saw_backoff_status = false;
-        for (prefix, result) in results {
+        let mut backoff_error = None;
+        let mut rate_limit: Option<Error> = None;
+        let mut pending_at_reset = None;
+        loop {
+            // After a 429, drain requests already in flight without starting any more.
+            while rate_limit.is_none()
+                && in_flight.len() < listing_concurrency
+                && let Some(prefix) = pending.pop_front()
+            {
+                in_flight.push(async move {
+                    let result = hub_client.list_tree_for_poll(&prefix).await;
+                    (prefix, result)
+                });
+            }
+            let Some((prefix, result)) = in_flight.next().await else {
+                if let Some(e) = rate_limit.take() {
+                    // Keep completed listings across windows. If a whole window
+                    // made no progress, let the outer loop handle the backoff.
+                    if let Some(delay) = e.retry_after()
+                        && pending_at_reset != Some(pending.len())
+                    {
+                        pending_at_reset = Some(pending.len());
+                        warn!(
+                            "Remote poll saw HTTP 429; resuming {} prefixes in {delay:?}",
+                            pending.len()
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    backoff_error = Some(e);
+                }
+                break;
+            };
             match result {
                 Ok(entries) => {
                     polled_prefixes.insert(prefix);
                     all_entries.extend(entries);
                 }
-                Err(e) => {
-                    if should_back_off(&e) {
-                        saw_backoff_status = true;
+                Err(e) if e.status() == Some(429) => {
+                    pending.push_back(prefix);
+                    if rate_limit
+                        .as_ref()
+                        .is_none_or(|previous| previous.retry_after() < e.retry_after())
+                    {
+                        rate_limit = Some(e);
                     }
+                }
+                Err(e) => {
                     warn!("Remote poll failed for prefix '{prefix}': {e}");
+                    if should_back_off(&e) {
+                        backoff_error = Some(e);
+                    }
                     failed_prefixes.push(prefix);
                 }
             }
@@ -311,10 +360,10 @@ impl super::VirtualFs {
         }
         // A failed prefix that wasn't confirmed deleted leaves its files
         // unreconciled this round.
-        let complete = failed_prefixes.iter().all(|p| polled_prefixes.contains(p));
+        let complete = pending.is_empty() && failed_prefixes.iter().all(|p| polled_prefixes.contains(p));
         Self::apply_poll_diff(all_entries, &polled_prefixes, inodes, negative_cache, invalidator);
         PollRound {
-            saw_backoff_status,
+            backoff_error,
             complete,
         }
     }
@@ -379,13 +428,24 @@ impl super::VirtualFs {
                                 Self::poll_round(hub_client, inodes, negative_cache, invalidator, listing_concurrency)
                                     .await;
                             if !round.complete {
-                                let delay = backoff.next();
-                                warn!("live-follow: reconcile round incomplete; retrying in {delay:?}");
+                                let mut delay = backoff.next();
+                                if let Some(e) = &round.backoff_error {
+                                    delay = poll_delay(delay, e);
+                                    warn!("live-follow: reconcile failed with {e}; retrying in {delay:?}");
+                                } else {
+                                    warn!("live-follow: reconcile round incomplete; retrying in {delay:?}");
+                                }
                                 tokio::time::sleep(delay).await;
                                 continue;
                             }
                         }
                         *last_revision = Some(rev);
+                    }
+                    Err(e) if e.status() == Some(429) => {
+                        let delay = poll_delay(backoff.next(), &e);
+                        warn!("live-follow: revision probe saw {e}; retrying in {delay:?}");
+                        tokio::time::sleep(delay).await;
+                        continue;
                     }
                     Err(e) => debug!("live-follow: revision probe failed ({e}); resuming from the last known one"),
                 }
