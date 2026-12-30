@@ -141,7 +141,8 @@ pub struct VfsConfig {
     /// Mode reported for directories listed from the remote (no POSIX metadata upstream).
     pub dir_mode: u16,
     /// Mode reported for files without a stored mode (default 0644). When
-    /// set (`--file-mode` passed), its bits are also added to stored modes.
+    /// set (`--file-mode` passed), its bits are also added to stored modes,
+    /// in place of the read bits added by default to modes read from the Hub.
     pub file_mode: Option<u16>,
     pub poll_interval_secs: u64,
     /// Maximum concurrent tree-listing requests per poll round.
@@ -233,6 +234,9 @@ pub struct VirtualFs {
     file_mode: u16,
     /// Bits of an explicit `--file-mode`, added to every file's own mode.
     file_mode_floor: u16,
+    /// Same for a mode read from the Hub: without `--file-mode`, such a file
+    /// stays readable by every user.
+    hub_mode_floor: u16,
     /// Negative lookup cache: paths known to not exist (TTL-based).
     negative_cache: Arc<RwLock<HashMap<String, Instant>>>,
     /// Per-directory loading locks: serializes concurrent ensure_children_loaded() calls
@@ -402,6 +406,7 @@ impl VirtualFs {
             dir_mode: config.dir_mode,
             file_mode: config.file_mode.unwrap_or(0o644),
             file_mode_floor: config.file_mode.unwrap_or(0),
+            hub_mode_floor: config.file_mode.unwrap_or(0o444),
             negative_cache,
             dir_loading_locks: Mutex::new(HashMap::new()),
             pending_commits: Mutex::new(HashMap::new()),
@@ -794,13 +799,19 @@ impl VirtualFs {
 
     fn make_vfs_attr(&self, entry: &InodeEntry) -> VirtualFsAttr {
         // A file's own (stored) mode wins over the `--file-mode` default, plus
-        // the bits of an explicit `--file-mode`; read-only mounts still strip
-        // the write bits.
+        // the bits of an explicit `--file-mode`. Without one, a mode read from
+        // the Hub keeps the file readable by all: a file stored as 0600 (e.g.
+        // by `mkstemp`) must not lock out users other than the mount owner. A
+        // mode set through this mount is reported as is, so chmod works.
+        // Read-only mounts ignore `--file-mode` and strip the write bits. Only
+        // the reported mode is widened, never the one sent to the Hub.
         let perm = match (entry.kind, entry.stored_perm()) {
             (InodeKind::Symlink, _) => 0o777,
-            (InodeKind::File, Some(perm)) if self.read_only => perm & !0o222,
+            (InodeKind::File, Some(perm)) if self.read_only => (perm & !0o222) | 0o444,
             (InodeKind::File, None) if self.read_only => 0o444,
-            (InodeKind::File, perm) => perm.unwrap_or(self.file_mode) | self.file_mode_floor,
+            (InodeKind::File, Some(perm)) if entry.mode_set_locally => perm | self.file_mode_floor,
+            (InodeKind::File, Some(perm)) => perm | self.hub_mode_floor,
+            (InodeKind::File, None) => self.file_mode,
             (InodeKind::Directory, _) if self.read_only => 0o555,
             _ => entry.mode,
         };
@@ -3109,6 +3120,7 @@ impl VirtualFs {
             mtime: source.mtime,
             mode: source.mode,
             stored_mode: source.stored_mode(),
+            mode_set_locally: source.mode_set_locally,
             uid: source.uid,
             gid: source.gid,
         }))
@@ -3327,6 +3339,7 @@ impl VirtualFs {
         );
         if let Some(entry) = inodes.get_mut(new_ino) {
             entry.set_stored_mode(source.stored_mode);
+            entry.mode_set_locally = source.mode_set_locally;
         }
         inodes.touch_parent(newparent, now);
         inodes.touch(new_ino);
@@ -4394,6 +4407,7 @@ struct LinkSource {
     mtime: SystemTime,
     mode: u16,
     stored_mode: Option<u32>,
+    mode_set_locally: bool,
     uid: u32,
     gid: u32,
 }
