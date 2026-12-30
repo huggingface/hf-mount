@@ -603,15 +603,15 @@ impl RemoteReader {
         }
 
         let mut stream = None;
-        if let Some((index, start, mut end)) = state.track(first, last, self.block_count()) {
-            // Opening many shards can race each whole-file download with
-            // 64 MiB of lookahead for a header. Keep the normal window for
-            // a lone reader and as soon as a scan advances past block zero.
-            if last == 0 && self.file_cache.is_some() && self.budget.open.load(Ordering::Relaxed) > 1 {
-                end = end.min(start + INITIAL_WINDOW);
+        if let Some((index, start, end)) = state.track(first, last, self.block_count()) {
+            // With several readers open, reading past a header can overlap
+            // a whole-file cache fill. Wait for the scan to advance.
+            let defer_read_ahead =
+                last == 0 && self.file_cache.is_some() && self.budget.open.load(Ordering::Relaxed) > 1;
+            if !defer_read_ahead {
+                self.extend_read_ahead(state, index, start, end, &mut runs);
+                stream = Some(state.streams[index].id);
             }
-            self.extend_read_ahead(state, index, start, end, &mut runs);
-            stream = Some(state.streams[index].id);
         }
         let receivers;
         (receivers, fetches) = self.prepare_fetches(state, runs, stream, Some(last));
@@ -1914,17 +1914,25 @@ mod tests {
         lone.read(0, 4096).await.unwrap();
         assert_eq!(lone.lock().streams[0].ahead_end, lone.block_count());
 
-        let reader = RemoteReader::new(
-            "hash".into(),
-            content.len() as u64,
-            xet.clone(),
-            Duration::from_secs(5),
-            false,
-            lone.budget.clone(),
-            Some(cache),
-        );
+        let open = |file_cache| {
+            RemoteReader::new(
+                "hash".into(),
+                content.len() as u64,
+                xet.clone(),
+                Duration::from_secs(5),
+                false,
+                lone.budget.clone(),
+                file_cache,
+            )
+        };
+        let uncached = open(None);
+        uncached.read(0, 4096).await.unwrap();
+        assert_eq!(uncached.lock().streams[0].ahead_end, uncached.block_count());
+        drop(uncached);
+
+        let reader = open(Some(cache));
         reader.read(0, 4096).await.unwrap();
-        assert_eq!(reader.lock().streams[0].ahead_end, 1 + INITIAL_WINDOW);
+        assert_eq!(reader.lock().streams[0].ahead_end, 1);
         reader.read(BLOCK_SIZE, 4096).await.unwrap();
         assert_eq!(reader.lock().streams[0].ahead_end, reader.block_count());
     }
