@@ -221,6 +221,29 @@ fn batch_mtime(t: SystemTime) -> (u64, u32) {
     (d.as_millis() as u64, d.subsec_nanos() % 1_000_000)
 }
 
+/// Error the Hub reports for an added file whose hash its CAS lookup misses,
+/// which happens right after the upload while that lookup lags the write.
+pub(crate) const XET_NOT_FOUND: &str = "File not found in Xet storage";
+
+/// Waits (ms) before each resend of the files refused with [`XET_NOT_FOUND`].
+#[cfg(not(test))]
+pub(crate) const REFUSED_RESEND_DELAYS_MS: [u64; 4] = [200, 400, 800, 1600];
+#[cfg(test)]
+pub(crate) const REFUSED_RESEND_DELAYS_MS: [u64; 4] = [10, 20, 40, 80];
+
+/// Body of a batch response: 200 when at least one op succeeded, 422 when none did.
+#[derive(Deserialize)]
+struct BatchResponse {
+    #[serde(default)]
+    failed: Vec<BatchFailure>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchFailure {
+    path: String,
+    error: String,
+}
+
 impl BatchOp {
     pub fn add_file(path: String, xet_hash: String, mtime: SystemTime, mode: Option<u32>) -> Self {
         let (mtime, mtime_nanos) = batch_mtime(mtime);
@@ -1094,6 +1117,12 @@ impl HubApiClient {
     }
 
     /// Execute batch operations (add/delete files) on the bucket.
+    ///
+    /// Files refused with [`XET_NOT_FOUND`] are resent alone, and the call
+    /// fails if the Hub still refuses one after the last resend. Deletes go in
+    /// a second request, and only when no add failed: the Hub applies them even
+    /// when it refuses an add, so a rename could lose both paths. With no
+    /// delete to hold back, a file refused for another reason is only logged.
     pub async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()> {
         let bucket_id = match &self.source {
             SourceKind::Bucket { bucket_id } => bucket_id,
@@ -1103,33 +1132,120 @@ impl HubApiClient {
         };
         let url = format!("{}/api/buckets/{}/batch", self.endpoint, bucket_id);
 
-        // Build NDJSON body, prepending path_prefix to each op's path.
-        let mut body = String::new();
-        for op in ops {
-            if self.path_prefix.is_empty() {
-                body.push_str(&serde_json::to_string(op)?);
-            } else {
-                let mut prefixed = op.clone();
-                let path = prefixed.path_mut();
+        let mut ops = ops.to_vec();
+        if !self.path_prefix.is_empty() {
+            for op in &mut ops {
+                let path = op.path_mut();
                 *path = self.prefixed_path(path);
-                body.push_str(&serde_json::to_string(&prefixed)?);
             }
-            body.push('\n');
         }
 
+        let (deletes, mut pending): (Vec<_>, Vec<_>) =
+            ops.into_iter().partition(|op| matches!(op, BatchOp::DeleteFile { .. }));
+
+        let mut delays = REFUSED_RESEND_DELAYS_MS.iter();
+        while !pending.is_empty() {
+            let (refused, other): (Vec<_>, Vec<_>) = self
+                .send_batch(&url, &pending)
+                .await?
+                .into_iter()
+                .partition(|failure| failure.error == XET_NOT_FOUND);
+            if let Some(failure) = other.first()
+                && !deletes.is_empty()
+            {
+                return Err(Error::hub_status(
+                    422,
+                    format!("batch operation: {} failed: {}", failure.path, failure.error),
+                ));
+            }
+            if refused.is_empty() {
+                break;
+            }
+            pending.retain_mut(|op| {
+                let path = op.path_mut();
+                refused.iter().any(|failure| failure.path == *path)
+            });
+            let delay = match delays.next() {
+                Some(delay) if !pending.is_empty() => Duration::from_millis(*delay),
+                _ => {
+                    return Err(Error::hub_status(
+                        422,
+                        format!("batch operation: {} failed: {XET_NOT_FOUND}", refused[0].path),
+                    ));
+                }
+            };
+            warn!(
+                "batch operation: {} file(s) refused ({XET_NOT_FOUND}), resending in {delay:?}",
+                pending.len()
+            );
+            tokio::time::sleep(delay).await;
+        }
+
+        if !deletes.is_empty() {
+            self.send_batch(&url, &deletes).await?;
+        }
+        Ok(())
+    }
+
+    /// Send one batch and return the ops the Hub refused. A 422 is an error
+    /// unless every failure in it is [`XET_NOT_FOUND`].
+    async fn send_batch(&self, url: &str, ops: &[BatchOp]) -> Result<Vec<BatchFailure>> {
+        const CONTEXT: &str = "batch operation";
+
+        let mut body = String::new();
+        for op in ops {
+            body.push_str(&serde_json::to_string(op)?);
+            body.push('\n');
+        }
         let body = bytes::Bytes::from(body);
-        send_with_retry(
+
+        let result = send_with_retry(
             || {
-                self.auth(self.client.post(&url))
+                self.auth(self.client.post(url))
                     .header("content-type", "application/x-ndjson")
                     .body(body.clone())
             },
-            "batch operation",
+            CONTEXT,
             false,
         )
-        .await?;
+        .await;
 
-        Ok(())
+        let failed = match result {
+            Ok(resp) => {
+                let text = resp.text().await?;
+                match serde_json::from_str::<BatchResponse>(&text) {
+                    Ok(response) => response.failed,
+                    Err(err) => {
+                        warn!("{CONTEXT}: unreadable response body: {err}");
+                        Vec::new()
+                    }
+                }
+            }
+            Err(err) => {
+                // send_with_retry puts the response body after "<context>: <status> ".
+                let failed = match &err {
+                    Error::Hub {
+                        message,
+                        status: Some(422),
+                        ..
+                    } => message
+                        .strip_prefix(&format!("{CONTEXT}: 422 "))
+                        .and_then(|text| serde_json::from_str::<BatchResponse>(text).ok())
+                        .map(|response| response.failed)
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                if failed.is_empty() || failed.iter().any(|failure| failure.error != XET_NOT_FOUND) {
+                    return Err(err);
+                }
+                failed
+            }
+        };
+
+        for failure in failed.iter().filter(|failure| failure.error != XET_NOT_FOUND) {
+            warn!("{CONTEXT}: {} failed: {}", failure.path, failure.error);
+        }
+        Ok(failed)
     }
 
     /// Download a file via HTTP GET on the resolve endpoint and write it to `dest`.
@@ -1345,6 +1461,7 @@ impl TokenRefresher for HubTokenRefresher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_mocks::{BatchRequests, batch_failures, batch_paths, batch_server};
 
     #[test]
     fn test_batch_op_add_file_serialization() {
@@ -1962,6 +2079,86 @@ mod tests {
         let result = send_with_retry(|| client.get(&url), "test", false).await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), Error::Hub { status: Some(302), .. }));
+    }
+
+    // ── batch_operations tests ────────────────────────────────────────
+
+    /// Bucket client on a `batch_server`, mounted at `prefix`.
+    async fn batch_client(prefix: &str, responses: Vec<(u16, String)>) -> (HubApiClient, BatchRequests) {
+        let (endpoint, requests) = batch_server(responses).await;
+        let mut client = make_test_client(prefix, None);
+        client.endpoint = endpoint;
+        (client, requests)
+    }
+
+    fn add_op(path: &str) -> BatchOp {
+        BatchOp::add_file(path.to_string(), format!("hash_{path}"), UNIX_EPOCH, None)
+    }
+
+    #[tokio::test]
+    async fn batch_resends_when_every_op_is_refused() {
+        let refused = batch_failures(&[("a", XET_NOT_FOUND), ("b", XET_NOT_FOUND)]);
+        let (client, requests) = batch_client("", vec![(422, refused)]).await;
+        client.batch_operations(&[add_op("a"), add_op("b")]).await.unwrap();
+        assert_eq!(batch_paths(&requests), [["a", "b"], ["a", "b"]]);
+    }
+
+    #[tokio::test]
+    async fn batch_resends_only_the_refused_ops() {
+        // The Hub reports full bucket paths, so the mount prefix is part of them.
+        let refused = batch_failures(&[("sub/b", XET_NOT_FOUND), ("sub/c", "Invalid file path")]);
+        let (client, requests) = batch_client("sub", vec![(200, refused)]).await;
+        let ops = [add_op("a"), add_op("b"), add_op("c")];
+        client.batch_operations(&ops).await.unwrap();
+        assert_eq!(batch_paths(&requests), [vec!["sub/a", "sub/b", "sub/c"], vec!["sub/b"]]);
+    }
+
+    #[tokio::test]
+    async fn batch_fails_when_still_refused_after_the_last_resend() {
+        let refused = batch_failures(&[("b", XET_NOT_FOUND)]);
+        let mut responses = vec![(200, refused.clone())];
+        responses.extend(vec![(422, refused); REFUSED_RESEND_DELAYS_MS.len()]);
+        let (client, requests) = batch_client("", responses).await;
+        let err = client.batch_operations(&[add_op("a"), add_op("b")]).await.unwrap_err();
+        assert_eq!(err.status(), Some(422));
+        assert_eq!(batch_paths(&requests).len(), 1 + REFUSED_RESEND_DELAYS_MS.len());
+    }
+
+    #[tokio::test]
+    async fn batch_sends_deletes_once_the_adds_are_accepted() {
+        let refused = batch_failures(&[("new", XET_NOT_FOUND)]);
+        let (client, requests) = batch_client("", vec![(422, refused)]).await;
+        let delete = BatchOp::DeleteFile {
+            path: "old".to_string(),
+        };
+        client.batch_operations(&[add_op("new"), delete]).await.unwrap();
+        assert_eq!(batch_paths(&requests), [["new"], ["new"], ["old"]]);
+    }
+
+    /// An add refused for any other reason, even next to accepted ones, holds
+    /// the deletes back too.
+    #[tokio::test]
+    async fn batch_sends_no_delete_when_an_add_failed() {
+        let refused = batch_failures(&[("new", "Invalid file path")]);
+        let (client, requests) = batch_client("", vec![(200, refused)]).await;
+        let delete = BatchOp::DeleteFile {
+            path: "old".to_string(),
+        };
+        let err = client
+            .batch_operations(&[add_op("other"), add_op("new"), delete])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("new failed: Invalid file path"));
+        assert_eq!(batch_paths(&requests), [["other", "new"]]);
+    }
+
+    #[tokio::test]
+    async fn batch_does_not_resend_other_failures() {
+        let mixed = batch_failures(&[("a", XET_NOT_FOUND), ("b", "Invalid file path")]);
+        let (client, requests) = batch_client("", vec![(422, mixed)]).await;
+        let err = client.batch_operations(&[add_op("a"), add_op("b")]).await.unwrap_err();
+        assert_eq!(err.status(), Some(422));
+        assert_eq!(batch_paths(&requests).len(), 1);
     }
 
     // ── head_file tests ───────────────────────────────────────────────

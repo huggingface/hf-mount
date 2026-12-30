@@ -240,24 +240,32 @@ impl Filesystem for FuseAdapter {
         let writable = accmode == libc::O_WRONLY || accmode == libc::O_RDWR;
         let truncate = (flags.0 & libc::O_TRUNC) != 0;
 
-        match self
-            .runtime
-            .block_on(self.virtual_fs.open(ino.0, writable, truncate, Some(req.pid())))
-        {
-            Ok(file_handle) => {
-                // Skip DIRECT_IO only for O_RDWR in simple streaming mode:
-                // streaming handles don't support read(), so DIRECT_IO would
-                // surface EBADF on any read attempt. O_WRONLY and read-only
-                // opens are fine.
-                let rdwr = accmode == libc::O_RDWR;
-                let flags = if rdwr && !self.advanced_writes {
-                    FopenFlags::empty()
-                } else {
-                    self.open_flags(writable)
-                };
-                reply.opened(FileHandle(file_handle), flags);
-            }
+        // Skip DIRECT_IO only for O_RDWR in simple streaming mode:
+        // streaming handles don't support read(), so DIRECT_IO would
+        // surface EBADF on any read attempt. O_WRONLY and read-only
+        // opens are fine.
+        let rdwr = accmode == libc::O_RDWR;
+        let open_flags = if rdwr && !self.advanced_writes {
+            FopenFlags::empty()
+        } else {
+            self.open_flags(writable)
+        };
+
+        let virtual_fs = self.virtual_fs.clone();
+        let pid = req.pid();
+        let mut open = Box::pin(async move { virtual_fs.open(ino.0, writable, truncate, Some(pid)).await });
+        let send = move |reply: ReplyOpen, result: VirtualFsResult<u64>| match result {
+            Ok(file_handle) => reply.opened(FileHandle(file_handle), open_flags),
             Err(e) => reply.error(Errno::from_i32(e)),
+        };
+        // As in read(), an open that waits finishes in a task: it may wait for
+        // a commit that only lands once a worker thread handles its release().
+        let _runtime = self.runtime.enter();
+        match open.as_mut().now_or_never() {
+            Some(result) => send(reply, result),
+            None => {
+                self.runtime.spawn(async move { send(reply, open.await) });
+            }
         }
     }
 

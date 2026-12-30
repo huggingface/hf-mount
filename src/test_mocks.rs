@@ -774,6 +774,82 @@ impl DownloadStreamOps for StallingDownloadStream {
 
 // ── Test VFS builder ──────────────────────────────────────────────────
 
+/// Ops of each batch request a `batch_server` received.
+pub type BatchRequests = Arc<Mutex<Vec<Vec<serde_json::Value>>>>;
+
+/// Hub HTTP server for tests of the real `HubApiClient`: returns its endpoint
+/// and the batches it receives. Tree listings are empty; batches are answered
+/// with `responses` in order, then with success.
+pub async fn batch_server(responses: Vec<(u16, String)>) -> (String, BatchRequests) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let requests = BatchRequests::default();
+    let log = requests.clone();
+
+    tokio::spawn(async move {
+        let mut responses = responses.into_iter();
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = tokio::io::BufReader::new(stream);
+            let mut request_line = String::new();
+            stream.read_line(&mut request_line).await.unwrap();
+            let mut content_length = 0;
+            loop {
+                let mut header = String::new();
+                stream.read_line(&mut header).await.unwrap();
+                let header = header.trim().to_ascii_lowercase();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some(value) = header.strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            stream.read_exact(&mut body).await.unwrap();
+
+            let (status, reply) = if request_line.starts_with("POST") {
+                let ops = String::from_utf8(body)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                log.lock().unwrap().push(ops);
+                responses.next().unwrap_or_else(|| (200, batch_failures(&[])))
+            } else {
+                (200, "[]".to_string())
+            };
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.ok();
+        }
+    });
+
+    (endpoint, requests)
+}
+
+/// Batch response body refusing `failed` (path, error) pairs.
+pub fn batch_failures(failed: &[(&str, &str)]) -> String {
+    let failed: Vec<_> = failed
+        .iter()
+        .map(|(path, error)| serde_json::json!({ "path": path, "error": error }))
+        .collect();
+    serde_json::json!({ "success": failed.is_empty(), "failed": failed }).to_string()
+}
+
+/// Paths of each batch request, in order.
+pub fn batch_paths(requests: &BatchRequests) -> Vec<Vec<String>> {
+    let requests = requests.lock().unwrap();
+    requests
+        .iter()
+        .map(|ops| ops.iter().map(|op| op["path"].as_str().unwrap().to_string()).collect())
+        .collect()
+}
+
 pub struct TestOpts {
     pub read_only: bool,
     pub advanced_writes: bool,
@@ -841,7 +917,7 @@ fn fresh_test_dir(prefix: &str) -> std::path::PathBuf {
 /// Build a VirtualFs for testing. Must be called from a sync context
 /// (not inside #[tokio::test]) because VirtualFs::new() calls block_on internally.
 pub fn make_test_vfs(
-    hub: Arc<MockHub>,
+    hub: Arc<dyn HubOps>,
     xet: Arc<MockXet>,
     opts: TestOpts,
     runtime: &tokio::runtime::Runtime,
