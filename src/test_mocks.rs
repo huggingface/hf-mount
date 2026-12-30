@@ -165,7 +165,8 @@ impl MockHub {
     }
 
     /// Make the next list_tree call fail with the given HTTP status (e.g.
-    /// 429 to simulate rate limiting after client-side retries).
+    /// 429 to simulate rate limiting after client-side retries). A 404 is
+    /// about the path, not the repository.
     pub fn fail_next_list_tree_with_status(&self, status: u16) {
         *self.list_tree_fail_status.lock().unwrap() = Some(status);
     }
@@ -243,7 +244,12 @@ impl HubOps for MockHub {
     async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>> {
         self.list_tree_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(status) = self.list_tree_fail_status.lock().unwrap().take() {
-            return Err(Error::hub_status(status, "mock list_tree failure"));
+            return Err(Error::Hub {
+                message: "mock list_tree failure".into(),
+                status: Some(status),
+                retry_after: None,
+                code: (status == 404).then(|| crate::error::ENTRY_NOT_FOUND.to_string()),
+            });
         }
         let tree = self.tree.lock().unwrap();
         let prefix_slash = if prefix.is_empty() {
@@ -484,6 +490,11 @@ impl MockXet {
             release: release.clone(),
         });
         UploadGate { entered, release }
+    }
+
+    /// Content stored under `hash`, by `add_file` or by an upload.
+    pub fn content(&self, hash: &str) -> Option<Bytes> {
+        self.files.lock().unwrap().get(hash).cloned()
     }
 
     pub fn add_file(&self, hash: &str, content: &[u8]) {
@@ -787,6 +798,7 @@ pub struct TestOpts {
     pub dir_mode: u16,
     pub file_mode: Option<u16>,
     pub file_cache: Option<Arc<crate::file_cache::FileCache>>,
+    pub flush_interval: Duration,
 }
 
 impl Default for TestOpts {
@@ -804,6 +816,7 @@ impl Default for TestOpts {
             dir_mode: 0o755,
             file_mode: None,
             file_cache: None,
+            flush_interval: Duration::ZERO,
         }
     }
 }
@@ -841,7 +854,7 @@ fn fresh_test_dir(prefix: &str) -> std::path::PathBuf {
 /// Build a VirtualFs for testing. Must be called from a sync context
 /// (not inside #[tokio::test]) because VirtualFs::new() calls block_on internally.
 pub fn make_test_vfs(
-    hub: Arc<MockHub>,
+    hub: Arc<dyn HubOps>,
     xet: Arc<MockXet>,
     opts: TestOpts,
     runtime: &tokio::runtime::Runtime,
@@ -889,7 +902,7 @@ pub fn make_test_vfs(
             direct_io: false,
             flush_debounce: Duration::from_millis(100),
             flush_max_batch_window: Duration::from_secs(1),
-            flush_interval: Duration::ZERO,
+            flush_interval: opts.flush_interval,
             flush_shutdown_timeout: Duration::from_secs(5),
             read_fetch_timeout: opts.read_fetch_timeout,
             read_ahead_bytes: 1 << 30,

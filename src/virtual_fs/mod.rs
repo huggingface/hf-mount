@@ -834,8 +834,9 @@ impl VirtualFs {
     /// Revalidate a remote file by checking the Hub for metadata changes.
     /// Skips HEAD if the inode was validated within `metadata_ttl`.
     /// If the file's xet_hash changed, updates the inode and invalidates kernel cache.
-    /// If the file was deleted (404), removes the inode.
-    /// On network errors, silently returns (graceful degradation).
+    /// If the file was deleted (404 about the file), removes the inode.
+    /// On any other error (network, access to the repository lost), keeps the
+    /// inode as it is: reads and saves then report the failure themselves.
     async fn revalidate_file(&self, ino: u64, full_path: &str, current_hash: Option<&str>, current_etag: Option<&str>) {
         // When serve_lookup_from_cache is true, skip HEAD if recently validated.
         // When false (minimal mode), always HEAD on every lookup.
@@ -1629,33 +1630,37 @@ impl VirtualFs {
                         .map(|e| self.make_vfs_attr(e))
                         .ok_or(libc::ENOENT);
                 }
-                match self.head_probe(&full_path).await {
+                let head_refused = match self.head_probe(&full_path).await {
                     HeadProbe::File(head) => return self.insert_file_from_head(parent, name, &full_path, head),
                     HeadProbe::Transient(e) => return Err(e.to_errno()),
-                    HeadProbe::Inconclusive => {}
-                }
+                    HeadProbe::Refused(e) => Some(e),
+                    HeadProbe::Inconclusive => None,
+                };
                 // The resolve endpoint returns 404 for directories, so a HEAD
                 // miss could still be a remotely-added dir. Targeted listing
                 // catches that; list_tree only returns strict descendants of
                 // the path, so a non-empty result means the dir exists.
                 let entries = match self.hub_client.list_tree(&full_path).await {
                     Ok(entries) => entries,
-                    Err(e) if e.is_transient() => {
-                        debug!("list miss-probe {} failed: {}", full_path, e);
-                        return Err(e.to_errno());
-                    }
                     // The repo tree endpoint returns 404 for a nonexistent
                     // path (buckets return an empty listing): an authoritative
-                    // miss. Other permanent failures also fall through to the
-                    // negative cache — pre-existing behavior, and unlike
-                    // transient ones they won't clear within NEG_CACHE_TTL.
+                    // miss.
+                    Err(e) if e.is_entry_not_found() => Vec::new(),
+                    // Any other failure says nothing about the path. ENOENT
+                    // would let the caller create a file over the one the Hub
+                    // still holds (e.g. while access to the bucket is lost).
                     Err(e) => {
-                        debug!("list miss-probe {} failed permanently: {}", full_path, e);
-                        Vec::new()
+                        debug!("list miss-probe {} failed: {}", full_path, e);
+                        return Err(e.to_errno());
                     }
                 };
                 if !entries.is_empty() {
                     return self.insert_dir(parent, name, &full_path);
+                }
+                // The listing only proves that there is no directory: whether
+                // a file exists was for the refused HEAD to say.
+                if let Some(e) = head_refused {
+                    return Err(e.to_errno());
                 }
                 self.negative_cache_insert(full_path);
                 return Err(libc::ENOENT);
@@ -1713,10 +1718,9 @@ impl VirtualFs {
                 // and may predate a remote commit: an inconclusive probe is
                 // not authoritative enough to negative-cache (uncached ENOENT
                 // lets the next lookup retry against a fresher listing), and
-                // a rate-limited probe surfaces its errno instead of a false
-                // ENOENT.
+                // a failed probe surfaces its errno instead of a false ENOENT.
                 match head_probe {
-                    HeadProbe::Transient(e) => Err(e.to_errno()),
+                    HeadProbe::Transient(e) | HeadProbe::Refused(e) => Err(e.to_errno()),
                     _ => Err(libc::ENOENT),
                 }
             }
@@ -1725,11 +1729,12 @@ impl VirtualFs {
 
     /// HEAD-probe `full_path` for a remotely-added file; both lookup miss
     /// paths start here. A sized hit resolves the file directly. A 404 (also
-    /// what the file-only resolve endpoint returns for directories), a
+    /// what the file-only resolve endpoint returns for directories) or a
     /// sizeless hit (only the tree listing has the authoritative size — with
-    /// 0, `open_readonly` would take the empty-file shortcut), or a permanent
-    /// failure are inconclusive: the caller defers to a listing. A transient
-    /// failure (429 rate limit, 5xx, network) is handed back so the caller
+    /// 0, `open_readonly` would take the empty-file shortcut) are
+    /// inconclusive: the caller defers to a listing. So does a refusal, but
+    /// only a listing that covers files can then turn it into ENOENT. A
+    /// transient failure (429 rate limit, 5xx, network) is handed back so the caller
     /// returns its errno — swallowing it into ENOENT would cache a false
     /// negative that hides a freshly committed path (e.g. a `_READY` marker)
     /// for NEG_CACHE_TTL even after the Hub recovers.
@@ -1743,7 +1748,7 @@ impl VirtualFs {
                     "HEAD probe {} failed permanently, deferring to listing: {}",
                     full_path, e
                 );
-                HeadProbe::Inconclusive
+                HeadProbe::Refused(e)
             }
         }
     }
@@ -2067,6 +2072,12 @@ impl VirtualFs {
         }
 
         let can_reuse_staging = !truncate && (is_dirty || staging_is_current) && local_exists;
+        // The Hub lists files without their hash to a user who can no longer
+        // read them. Starting from an empty file would save a partial one.
+        if !self.overlay() && !can_reuse_staging && !truncate && xet_hash.is_empty() && size > 0 {
+            error!("Cannot open {} for writing: its content hash is unknown", full_path);
+            return Err(libc::EIO);
+        }
 
         if !can_reuse_staging {
             // Clear the flag before touching disk so a partial failure (e.g.
@@ -4130,6 +4141,9 @@ impl VirtualFs {
                                 error!("Failed to download file for truncate: {}", e);
                                 return Err(libc::EIO);
                             }
+                        } else if file_size > 0 && !self.overlay() {
+                            error!("Cannot truncate {}: its content hash is unknown", full_path);
+                            return Err(libc::EIO);
                         } else if let Err(e) = self.open_local_backing_file(ino, &full_path, true, true, true, true) {
                             error!("Failed to create staging file for truncate: {}", e);
                             return Err(libc::EIO);
@@ -4427,6 +4441,9 @@ enum HeadProbe {
     File(crate::hub_api::HeadFileInfo),
     Inconclusive,
     Transient(crate::error::Error),
+    /// Permanent failure (access lost, repository gone): says nothing about
+    /// the file.
+    Refused(crate::error::Error),
 }
 
 /// The channel's final commit outcome once it reached a terminal state
@@ -4540,5 +4557,7 @@ enum ReadTarget {
     Remote(Arc<RemoteReader>),
 }
 
+#[cfg(test)]
+mod access_tests;
 #[cfg(test)]
 mod tests;
