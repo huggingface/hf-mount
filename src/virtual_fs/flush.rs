@@ -331,8 +331,9 @@ async fn flush_loop(
 /// `cancel_delete` cannot revoke an in-flight delete. The same race exists for dirty
 /// writes (flush_batch reads inode state, then a concurrent rename can change the path).
 /// In both cases the next flush cycle corrects the state: recreated files are dirty and
-/// get re-uploaded, clean renames send their own batch ops. The window is bounded by a
-/// single Hub round-trip (~100ms). Could be fixed with an in-flight set, but not worth
+/// get re-uploaded, clean renames send their own batch ops. The window is a single
+/// Hub round-trip (~100ms), or about 3 s for a dirty write or a clean rename the Hub
+/// refuses and `batch_operations` resends. Could be fixed with an in-flight set, but not worth
 /// the complexity given the self-healing behavior.
 async fn flush_pending_deletes(queue: &Mutex<Vec<String>>, hub_client: &dyn HubOps) {
     let paths: Vec<String> = {

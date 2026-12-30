@@ -3,9 +3,11 @@ use std::time::Duration;
 use super::inode::ROOT_INODE;
 use super::*;
 use crate::follow::{FollowChange, FollowEvent, FollowOp};
-use crate::hub_api::HeadFileInfo;
-use crate::hub_api::tests::{batch_failures, batch_paths};
-use crate::test_mocks::{MockHub, MockXet, TestOpts, make_overlay_test_vfs_with_root, make_test_vfs};
+use crate::hub_api::{HeadFileInfo, HubApiClient, REFUSED_RESEND_DELAYS_MS, XET_NOT_FOUND};
+use crate::test_mocks::{
+    BatchRequests, MockHub, MockXet, TestOpts, batch_failures, batch_paths, batch_server,
+    make_overlay_test_vfs_with_root, make_test_vfs,
+};
 
 /// Create a fresh overlay temp dir, removing any stale contents from previous runs.
 fn fresh_overlay_dir(name: &str) -> std::path::PathBuf {
@@ -486,6 +488,25 @@ fn commit_hook_notifies_waiting_open() {
     });
 }
 
+/// Close a new file and hold its commit at the Hub until the returned barrier
+/// is waited on. Returns the inode, the barrier and the release() task.
+async fn release_held_at_hub(
+    hub: &std::sync::Arc<MockHub>,
+    vfs: &std::sync::Arc<VirtualFs>,
+) -> (
+    u64,
+    std::sync::Arc<tokio::sync::Barrier>,
+    tokio::task::JoinHandle<VirtualFsResult<()>>,
+) {
+    let (ino, fh) = create_with_data(vfs, "new.txt").await;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    hub.set_batch_barrier(barrier.clone());
+    let release_vfs = vfs.clone();
+    let release_task = tokio::spawn(async move { release_vfs.release(fh).await });
+    assert!(wait_until(|| vfs.pending_commits.lock().unwrap().contains_key(&ino)).await);
+    (ino, barrier, release_task)
+}
+
 /// A read-only open waits for the commit a closed writer is still making,
 /// then serves the committed content.
 #[test]
@@ -495,20 +516,7 @@ fn open_readonly_waits_for_commit_in_flight() {
     let (rt, vfs) = vfs_simple(&hub, &xet);
 
     rt.block_on(async {
-        let (attr, fh) = vfs
-            .create(ROOT_INODE, "new.txt", 0o644, 1000, 1000, Some(42))
-            .await
-            .unwrap();
-        let ino = attr.ino;
-        write_blocking(&vfs, ino, fh, 0, b"data").await.unwrap();
-
-        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-        hub.set_batch_barrier(barrier.clone());
-        let release_vfs = vfs.clone();
-        let release_task = tokio::spawn(async move { release_vfs.release(fh).await });
-        while vfs.pending_commits.lock().unwrap().get(&ino).is_none() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        let (ino, barrier, release_task) = release_held_at_hub(&hub, &vfs).await;
 
         let open_vfs = vfs.clone();
         let open_task = tokio::spawn(async move { open_vfs.open(ino, false, false, Some(43)).await });
@@ -524,6 +532,24 @@ fn open_readonly_waits_for_commit_in_flight() {
             _ => panic!("expected a remote-backed handle"),
         }
         vfs.release(read_fh).await.unwrap();
+    });
+}
+
+/// A read-only open gives up with EAGAIN, not an empty file, when the commit
+/// outlasts READ_COMMIT_WAIT.
+#[test]
+fn open_readonly_fails_when_the_commit_takes_too_long() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let (ino, barrier, release_task) = release_held_at_hub(&hub, &vfs).await;
+        let result = vfs.open(ino, false, false, Some(43)).await;
+        assert_eq!(result.unwrap_err(), libc::EAGAIN);
+
+        barrier.wait().await;
+        release_task.await.unwrap().unwrap();
     });
 }
 
@@ -552,19 +578,17 @@ fn open_readonly_does_not_wait_for_a_held_open_writer() {
     });
 }
 
-const XET_NOT_FOUND: &str = "File not found in Xet storage";
+/// Requests sent for a file the Hub never accepts: the first, then each resend.
+const SENDS_UNTIL_GIVEN_UP: usize = 1 + REFUSED_RESEND_DELAYS_MS.len();
 
 /// VFS on a real HubApiClient whose server answers batches with `responses`.
 fn vfs_on_batch_server(
     responses: Vec<(u16, String)>,
     advanced_writes: bool,
-) -> (
-    tokio::runtime::Runtime,
-    std::sync::Arc<VirtualFs>,
-    crate::hub_api::tests::BatchRequests,
-) {
+) -> (tokio::runtime::Runtime, std::sync::Arc<VirtualFs>, BatchRequests) {
     let rt = new_runtime();
-    let (client, requests) = rt.block_on(crate::hub_api::tests::batch_server("", responses));
+    let (endpoint, requests) = rt.block_on(batch_server(responses));
+    let client = HubApiClient::new(&endpoint, None, "user/bucket", "test");
     let opts = TestOpts {
         advanced_writes,
         ..Default::default()
@@ -598,11 +622,11 @@ fn streaming_close_resends_refused_save() {
 #[test]
 fn streaming_close_fails_when_still_refused() {
     let refused = batch_failures(&[("a.txt", XET_NOT_FOUND)]);
-    let (rt, vfs, requests) = vfs_on_batch_server(vec![(200, refused); 5], false);
+    let (rt, vfs, requests) = vfs_on_batch_server(vec![(200, refused); SENDS_UNTIL_GIVEN_UP], false);
     rt.block_on(async {
         let (ino, fh) = create_with_data(&vfs, "a.txt").await;
         assert_eq!(vfs.flush(ino, fh, Some(42)).await.unwrap_err(), libc::EIO);
-        assert_eq!(batch_paths(&requests).len(), 5);
+        assert_eq!(batch_paths(&requests).len(), SENDS_UNTIL_GIVEN_UP);
         assert!(vfs.inode_table.read().unwrap().get(ino).unwrap().is_dirty());
         vfs.release(fh).await.unwrap();
     });
@@ -620,13 +644,7 @@ fn advanced_flush_resends_only_the_refused_file() {
         vfs.release(fh_b).await.unwrap();
 
         let is_dirty = |ino| vfs.inode_table.read().unwrap().get(ino).unwrap().is_dirty();
-        for _ in 0..500 {
-            if !is_dirty(ino_a) && !is_dirty(ino_b) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!is_dirty(ino_a) && !is_dirty(ino_b));
+        assert!(wait_until(|| !is_dirty(ino_a) && !is_dirty(ino_b)).await);
         assert_eq!(batch_paths(&requests), [vec!["a.txt", "b.txt"], vec!["b.txt"]]);
     });
 }
@@ -636,21 +654,19 @@ fn advanced_flush_resends_only_the_refused_file() {
 #[test]
 fn advanced_flush_keeps_a_file_still_refused() {
     let refused = batch_failures(&[("a.txt", XET_NOT_FOUND)]);
-    let (rt, vfs, requests) = vfs_on_batch_server(vec![(200, refused); 5], true);
+    let (rt, vfs, requests) = vfs_on_batch_server(vec![(200, refused); SENDS_UNTIL_GIVEN_UP], true);
     rt.block_on(async {
         let (ino, fh) = create_with_data(&vfs, "a.txt").await;
         vfs.release(fh).await.unwrap();
 
         let mut reported = None;
-        for _ in 0..1000 {
+        wait_until(|| {
             reported = vfs.flush_manager.as_ref().unwrap().check_error(ino);
-            if reported.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            reported.is_some()
+        })
+        .await;
         assert!(reported.expect("flush error reported").contains(XET_NOT_FOUND));
-        assert_eq!(batch_paths(&requests).len(), 5);
+        assert_eq!(batch_paths(&requests).len(), SENDS_UNTIL_GIVEN_UP);
         assert!(vfs.inode_table.read().unwrap().get(ino).unwrap().is_dirty());
         assert!(vfs.staging.path(ino).unwrap().exists());
     });
@@ -662,7 +678,7 @@ fn advanced_flush_keeps_a_file_still_refused() {
 fn rename_refused_keeps_the_old_path() {
     let refused = batch_failures(&[("new.txt", XET_NOT_FOUND)]);
     let mut responses = vec![(200, batch_failures(&[]))]; // the first save
-    responses.extend(vec![(422, refused); 5]);
+    responses.extend(vec![(422, refused); SENDS_UNTIL_GIVEN_UP]);
     let (rt, vfs, requests) = vfs_on_batch_server(responses, false);
     rt.block_on(async {
         let (ino, fh) = create_with_data(&vfs, "old.txt").await;
@@ -673,7 +689,7 @@ fn rename_refused_keeps_the_old_path() {
         assert_eq!(result.unwrap_err(), libc::EIO);
         let sent = batch_paths(&requests);
         assert_eq!(sent[0], ["old.txt"]);
-        assert_eq!(sent[1..], vec![["new.txt"]; 5]);
+        assert_eq!(sent[1..], vec![["new.txt"]; SENDS_UNTIL_GIVEN_UP]);
         assert_eq!(&*vfs.inode_table.read().unwrap().get(ino).unwrap().full_path, "old.txt");
     });
 }

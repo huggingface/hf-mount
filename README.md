@@ -330,6 +330,8 @@ Files can be stale for up to `--metadata-ttl-ms` (default 10 s) after a remote u
 
 A lookup of a path that does not exist yet probes the Hub directly, so a file added remotely is visible as soon as the upload lands. Repeated misses are served from a negative cache for `--negative-ttl-ms` (default 1 s) without hitting the Hub; a client that probes a path before the producer finishes uploading sees it at most that long after it lands.
 
+In streaming mode, opening a file for reading while this mount is still committing it waits for the commit, up to 15 s, then fails with `EAGAIN`. It does not wait while a writer still has the file open.
+
 ### Writes
 
 | | Streaming (default) | Advanced (`--advanced-writes`) |
@@ -341,6 +343,8 @@ A lookup of a path that does not exist yet probes the Hub directly, so a file ad
 | Disk space needed | None | Full file size per open file |
 
 **Streaming mode** buffers writes in memory and uploads on `close()`. A crash before close means data loss.
+
+Right after an upload, the Hub can briefly refuse the new file (`File not found in Xet storage`). hf-mount resends it for about 3 s, in both modes, so a streaming `close()` can take that much longer; if the Hub still refuses it, the write fails with an error.
 
 > **Note:** Streaming mode does not support text editors (vim, nano, emacs). Editors that use
 > unlink+create save patterns will be blocked (`EPERM`) to prevent data loss.

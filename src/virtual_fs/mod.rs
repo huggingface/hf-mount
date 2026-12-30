@@ -72,9 +72,13 @@ const NEG_CACHE_CAPACITY: usize = 1_000;
 const INVAL_BATCH_SIZE: usize = 64;
 const INVAL_BATCH_PAUSE: Duration = Duration::from_millis(10);
 
-/// How long a read-only open waits for a streaming commit: covers a commit
-/// resent until refused in flush() and again in release() (about 10 s).
+/// How long a read-only open waits for a streaming commit before it fails with
+/// EAGAIN. Covers a commit refused by the Hub and resent in flush() then in
+/// release() (about 10 s). A slow upload or a rate-limited Hub can take longer.
+#[cfg(not(test))]
 const READ_COMMIT_WAIT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const READ_COMMIT_WAIT: Duration = Duration::from_secs(2);
 
 /// What to drop when invalidating a cached inode.
 ///
@@ -1360,10 +1364,16 @@ impl VirtualFs {
     /// inode, whose bytes are not readable until it lands.
     ///
     /// A writer that only deferred its commit still holds the file open, for
-    /// any length of time (`cmd > log` while `log` is read): no wait. The wait
-    /// is bounded because a failed flush() is retried by a release() that needs
-    /// a FUSE thread, and waiting opens may hold them all.
+    /// any length of time (`cmd > log` while `log` is read): no wait.
     async fn await_commit_before_read(&self, ino: u64) -> VirtualFsResult<()> {
+        let has_pending_commit = self
+            .pending_commits
+            .lock()
+            .expect("pending_commits poisoned")
+            .contains_key(&ino);
+        if !has_pending_commit {
+            return Ok(());
+        }
         let still_writing = self.streaming_channel_for(ino).is_some_and(|channel| {
             matches!(
                 &*channel.state.lock().expect("state poisoned"),
