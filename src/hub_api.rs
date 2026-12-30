@@ -70,6 +70,10 @@ pub(crate) fn strict_descendant_rel<'a>(path: &'a str, prefix: &str) -> Option<&
 #[async_trait::async_trait]
 pub trait HubOps: Send + Sync {
     async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>>;
+    /// Let the poller coordinate rate limits across all prefix listings.
+    async fn list_tree_for_poll(&self, prefix: &str) -> Result<Vec<TreeEntry>> {
+        self.list_tree(prefix).await
+    }
     async fn head_file(&self, path: &str) -> Result<Option<HeadFileInfo>>;
     async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()>;
     async fn download_file_http(&self, path: &str, dest: &Path) -> Result<()>;
@@ -427,6 +431,12 @@ fn parse_retry_delay(headers: &reqwest::header::HeaderMap) -> Option<std::time::
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
+fn retry_after_from_body(body: &str) -> Option<Duration> {
+    let data: serde_json::Value = serde_json::from_str(body).ok()?;
+    let seconds = data.get("retryAfter")?.as_u64()?;
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
 /// Build an authenticated GET request during client initialization (before HubApiClient exists).
 fn init_auth_get(
     client: &Client,
@@ -484,6 +494,21 @@ async fn send_with_retry(
     context: &str,
     accept_redirects: bool,
 ) -> Result<reqwest::Response> {
+    send_with_policy(build_request, context, accept_redirects, RateLimitPolicy::Retry).await
+}
+
+#[derive(Clone, Copy)]
+enum RateLimitPolicy {
+    Retry,
+    DeferToPoller,
+}
+
+async fn send_with_policy(
+    build_request: impl Fn() -> reqwest::RequestBuilder,
+    context: &str,
+    accept_redirects: bool,
+    rate_limit: RateLimitPolicy,
+) -> Result<reqwest::Response> {
     const MAX_RETRIES: u32 = 2;
     let mut attempt = 0;
     loop {
@@ -494,8 +519,22 @@ async fn send_with_retry(
             }
             Ok(resp) => {
                 let status = resp.status().as_u16();
-                let hinted_delay = parse_retry_delay(resp.headers());
-                if is_retryable_status(status) && attempt <= MAX_RETRIES {
+                let mut hinted_delay = parse_retry_delay(resp.headers());
+                let retry = is_retryable_status(status) && attempt <= MAX_RETRIES;
+                let body = if status == 429 || !retry {
+                    resp.text().await.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if status == 429 {
+                    hinted_delay = hinted_delay.or_else(|| retry_after_from_body(&body));
+                }
+                // A foreground lookup shouldn't block for a whole quota window.
+                // Polls coordinate even short waits across all prefix listings.
+                let defer = status == 429
+                    && (matches!(rate_limit, RateLimitPolicy::DeferToPoller)
+                        || hinted_delay.is_some_and(|delay| delay > MAX_RETRY_DELAY));
+                if retry && !defer {
                     let delay = hinted_delay
                         .unwrap_or_else(|| retry_delay(attempt))
                         .min(MAX_RETRY_DELAY);
@@ -503,7 +542,6 @@ async fn send_with_retry(
                     tokio::time::sleep(delay).await;
                     continue;
                 }
-                let body = resp.text().await.unwrap_or_default();
                 return Err(Error::Hub {
                     message: format!("{context}: {status} {body}"),
                     status: Some(status),
@@ -843,14 +881,21 @@ impl HubApiClient {
     /// here, at the boundary where that server behavior originates. Consumers
     /// can rely on every entry being a descendant of `prefix`.
     pub async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>> {
+        self.list_tree_with_policy(prefix, RateLimitPolicy::Retry).await
+    }
+
+    async fn list_tree_with_policy(&self, prefix: &str, rate_limit: RateLimitPolicy) -> Result<Vec<TreeEntry>> {
         let api_prefix = self.prefixed_path(prefix);
         let mut entries = match &self.source {
-            SourceKind::Bucket { bucket_id } => self.list_tree_bucket(bucket_id, &api_prefix).await?,
+            SourceKind::Bucket { bucket_id } => self.list_tree_bucket(bucket_id, &api_prefix, rate_limit).await?,
             SourceKind::Repo {
                 repo_id,
                 repo_type,
                 revision,
-            } => self.list_tree_repo(repo_id, *repo_type, revision, &api_prefix).await?,
+            } => {
+                self.list_tree_repo(repo_id, *repo_type, revision, &api_prefix, rate_limit)
+                    .await?
+            }
         };
         if !api_prefix.is_empty() {
             entries.retain(|e| strict_descendant_rel(&e.path, &api_prefix).is_some());
@@ -872,7 +917,12 @@ impl HubApiClient {
         Ok(entries)
     }
 
-    async fn list_tree_bucket(&self, bucket_id: &str, prefix: &str) -> Result<Vec<TreeEntry>> {
+    async fn list_tree_bucket(
+        &self,
+        bucket_id: &str,
+        prefix: &str,
+        rate_limit: RateLimitPolicy,
+    ) -> Result<Vec<TreeEntry>> {
         let mut all_entries = Vec::new();
         let recursive_param = "?recursive=false&limit=5000";
         let mut url = if prefix.is_empty() {
@@ -887,7 +937,7 @@ impl HubApiClient {
         };
 
         loop {
-            let resp = send_with_retry(|| self.auth(self.client.get(&url)), "tree listing", false).await?;
+            let resp = send_with_policy(|| self.auth(self.client.get(&url)), "tree listing", false, rate_limit).await?;
 
             let next_url = resp
                 .headers()
@@ -913,6 +963,7 @@ impl HubApiClient {
         repo_type: RepoType,
         revision: &str,
         prefix: &str,
+        rate_limit: RateLimitPolicy,
     ) -> Result<Vec<TreeEntry>> {
         let mut all_entries = Vec::new();
         let params = "?limit=1000";
@@ -936,7 +987,13 @@ impl HubApiClient {
         };
 
         loop {
-            let resp = send_with_retry(|| self.auth(self.client.get(&url)), "repo tree listing", false).await?;
+            let resp = send_with_policy(
+                || self.auth(self.client.get(&url)),
+                "repo tree listing",
+                false,
+                rate_limit,
+            )
+            .await?;
 
             let next_url = resp
                 .headers()
@@ -1249,6 +1306,9 @@ pub fn mtime_from_http_date(s: &str) -> SystemTime {
 impl HubOps for HubApiClient {
     async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>> {
         self.list_tree(prefix).await
+    }
+    async fn list_tree_for_poll(&self, prefix: &str) -> Result<Vec<TreeEntry>> {
+        self.list_tree_with_policy(prefix, RateLimitPolicy::DeferToPoller).await
     }
     async fn head_file(&self, path: &str) -> Result<Option<HeadFileInfo>> {
         self.head_file(path).await
@@ -1856,6 +1916,10 @@ mod tests {
 
     /// Minimal HTTP server that responds with a given sequence of status codes.
     async fn mock_server(responses: Vec<u16>) -> String {
+        mock_server_with_limit(responses, "", "").await
+    }
+
+    async fn mock_server_with_limit(responses: Vec<u16>, headers: &'static str, limit_body: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1876,9 +1940,9 @@ mod tests {
                     503 => "Service Unavailable",
                     _ => "Unknown",
                 };
-                let body = format!("status {status}");
+                let body = if status == 429 { limit_body } else { "" };
                 let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} {reason}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).await.ok();
@@ -1911,6 +1975,38 @@ mod tests {
         let client = Client::new();
         let resp = send_with_retry(|| client.get(&url), "test", false).await.unwrap();
         assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn send_with_retry_returns_long_rate_limit_hint_to_caller() {
+        let url = mock_server_with_limit(
+            vec![429, 200],
+            "RateLimit: \"api\";r=0;t=147\r\n",
+            r#"{"retryAfter":24}"#,
+        )
+        .await;
+        let client = Client::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            send_with_retry(|| client.get(&url), "test", false),
+        )
+        .await
+        .expect("a long reset window should not block the request")
+        .unwrap_err();
+        assert_eq!(err.status(), Some(429));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(147)));
+    }
+
+    #[tokio::test]
+    async fn poll_listing_defers_even_a_short_rate_limit_to_the_poller() {
+        let url = mock_server_with_limit(vec![429, 200], "", r#"{"retryAfter":24}"#).await;
+        let client = HubApiClient::new(&url, None, "test", "test");
+        let err = tokio::time::timeout(Duration::from_secs(3), client.list_tree_for_poll(""))
+            .await
+            .expect("a listing must notify the poller before retrying")
+            .unwrap_err();
+        assert_eq!(err.status(), Some(429));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(24)));
     }
 
     #[tokio::test]

@@ -964,8 +964,7 @@ fn mountinfo_has_hf_mount(mountinfo: &str, target: &Path) -> bool {
 }
 
 /// Retry window for Hub calls made during mount startup, before the FUSE
-/// mount exists. Under a per-user 429 storm a single `send_with_retry` (2
-/// tries, RateLimit hint capped at 30s) can be outlasted by the storm;
+/// mount exists. A per-user 429 storm can outlast a single `send_with_retry`;
 /// panicking here crash-loops the mount pod/sidecar and resets all startup
 /// progress. Keep retrying transient failures for up to this window instead,
 /// sleeping what the server asked for (`Error::retry_after`) when it said,
@@ -997,10 +996,12 @@ where
         // Hub error (status, endpoint) instead of a synthetic message. The
         // delay is never zero (t=0 hints parse as None), so this also covers
         // an already-consumed deadline.
-        let delay = e
-            .retry_after()
-            .unwrap_or_else(|| crate::hub_api::retry_delay(attempt_no))
-            .min(crate::hub_api::MAX_RETRY_DELAY);
+        let delay = match (e.status(), e.retry_after()) {
+            (Some(429), Some(reset)) => reset,
+            (_, hint) => hint
+                .unwrap_or_else(|| crate::hub_api::retry_delay(attempt_no))
+                .min(crate::hub_api::MAX_RETRY_DELAY),
+        };
         let remaining = STARTUP_RETRY_DEADLINE.saturating_sub(start.elapsed());
         if delay >= remaining {
             return Err(e);
@@ -1102,6 +1103,22 @@ mod tests {
     };
     use std::path::Path;
     use xet_runtime::config::XetConfig;
+
+    #[tokio::test]
+    async fn startup_returns_rate_limit_error_when_reset_exceeds_deadline() {
+        let retry = super::retry_startup::<(), _>("test", || async {
+            Err(crate::error::Error::Hub {
+                message: "rate limited".into(),
+                status: Some(429),
+                retry_after: Some(super::STARTUP_RETRY_DEADLINE),
+            })
+        });
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), retry)
+            .await
+            .expect("the reset cannot fit in the startup window")
+            .unwrap_err();
+        assert_eq!(err.status(), Some(429));
+    }
 
     #[test]
     fn mountinfo_matches_hf_mount_mounts_only() {

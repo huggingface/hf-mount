@@ -3103,6 +3103,111 @@ fn poll_skips_list_tree_when_revision_unchanged() {
     });
 }
 
+#[test]
+fn poll_stops_listing_on_first_rate_limit() {
+    let hub = MockHub::new_repo();
+    hub.add_file("dir/file.txt", 10, Some("h1"), None);
+    let (rt, vfs) = vfs_repo(&hub, &MockXet::new());
+    rt.block_on(async {
+        let dir = vfs.lookup(ROOT_INODE, "dir").await.unwrap();
+        vfs.readdir(dir.ino).await.unwrap();
+        assert_eq!(vfs.inode_table.read().unwrap().loaded_dir_prefixes().len(), 2);
+
+        let before = hub.list_tree_call_count();
+        hub.fail_next_list_tree_with_status(429);
+        let client: Arc<dyn HubOps> = hub.clone();
+        let round = VirtualFs::poll_round(&client, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator, 1).await;
+        assert_eq!(hub.list_tree_call_count(), before + 1);
+        assert!(!round.complete);
+    });
+}
+
+#[test]
+fn poll_resumes_unfinished_prefixes_across_rate_limit_windows() {
+    let hub = MockHub::new_repo();
+    hub.add_file("a/file.txt", 10, Some("h1"), None);
+    hub.add_file("b/file.txt", 10, Some("h2"), None);
+    let (rt, vfs) = vfs_repo(&hub, &MockXet::new());
+    rt.block_on(async {
+        for name in ["a", "b"] {
+            let dir = vfs.lookup(ROOT_INODE, name).await.unwrap();
+            vfs.readdir(dir.ino).await.unwrap();
+        }
+        let delay = Duration::from_millis(25);
+        let limited = || {
+            Err(crate::error::Error::Hub {
+                message: "rate limited".into(),
+                status: Some(429),
+                retry_after: Some(delay),
+            })
+        };
+        let client: Arc<dyn HubOps> = hub.clone();
+        let poll = || VirtualFs::poll_round(&client, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator, 1);
+        // Only one of the three prefixes can be listed per window.
+        hub.list_tree_results
+            .lock()
+            .unwrap()
+            .extend([Ok(()), limited(), Ok(()), limited(), Ok(())]);
+        let before = hub.list_tree_call_count();
+        let start = std::time::Instant::now();
+        assert!(poll().await.complete);
+        assert_eq!(hub.list_tree_call_count(), before + 5);
+        assert!(start.elapsed() >= delay * 2);
+
+        // A second 429 without any progress goes back to the outer loop.
+        hub.list_tree_results.lock().unwrap().extend([limited(), limited()]);
+        let round = poll().await;
+        assert!(!round.complete);
+        assert_eq!(round.backoff_error.unwrap().retry_after(), Some(delay));
+    });
+}
+
+#[test]
+fn poll_waits_for_the_longest_reset_across_concurrent_listings() {
+    let hub = MockHub::new_repo();
+    hub.add_file("dir/file.txt", 10, Some("h1"), None);
+    let (rt, vfs) = vfs_repo(&hub, &MockXet::new());
+    rt.block_on(async {
+        let dir = vfs.lookup(ROOT_INODE, "dir").await.unwrap();
+        vfs.readdir(dir.ino).await.unwrap();
+        let client: Arc<dyn HubOps> = hub.clone();
+        for resets in [[5, 40], [40, 5]] {
+            hub.list_tree_results.lock().unwrap().extend(resets.map(|ms| {
+                Err(crate::error::Error::Hub {
+                    message: "rate limited".into(),
+                    status: Some(429),
+                    retry_after: Some(Duration::from_millis(ms)),
+                })
+            }));
+            let before = hub.list_tree_call_count();
+            let start = std::time::Instant::now();
+            let round =
+                VirtualFs::poll_round(&client, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator, 2).await;
+            assert!(round.complete);
+            assert_eq!(hub.list_tree_call_count(), before + 4);
+            assert!(start.elapsed() >= Duration::from_millis(40));
+        }
+    });
+}
+
+#[test]
+fn poll_retries_same_revision_after_rate_limit() {
+    let hub = MockHub::new_repo();
+    hub.add_file("file.txt", 10, Some("h1"), None);
+    let (rt, vfs) = vfs_repo(&hub, &MockXet::new());
+    rt.block_on(async {
+        vfs.lookup(ROOT_INODE, "file.txt").await.unwrap();
+        let before = hub.list_tree_call_count();
+        let (stop, handle) = spawn_poll_loop(&vfs, &hub, false);
+        assert!(wait_until(|| hub.probe_revision_call_count() >= 2).await);
+        hub.fail_next_list_tree_with_status(429);
+        hub.set_revision("rev-b");
+        assert!(wait_until(|| hub.list_tree_call_count() >= before + 2).await);
+        stop.notify_one();
+        handle.await.unwrap();
+    });
+}
+
 // ── live-follow ─────────────────────────────────────────────────────
 
 fn follow_change(path: &str, op: FollowOp) -> FollowChange {
