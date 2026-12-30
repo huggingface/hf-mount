@@ -495,6 +495,7 @@ async fn send_with_retry(
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 let hinted_delay = parse_retry_delay(resp.headers());
+                let code = header_str(resp.headers(), "x-error-code").map(str::to_string);
                 if is_retryable_status(status) && attempt <= MAX_RETRIES {
                     let delay = hinted_delay
                         .unwrap_or_else(|| retry_delay(attempt))
@@ -508,6 +509,7 @@ async fn send_with_retry(
                     message: format!("{context}: {status} {body}"),
                     status: Some(status),
                     retry_after: hinted_delay,
+                    code,
                 });
             }
             Err(err) if is_transient_http(&err) && attempt <= MAX_RETRIES => {
@@ -812,11 +814,13 @@ impl HubApiClient {
         }
         if !resp.status().is_success() {
             let retry_after = parse_retry_delay(resp.headers());
+            let code = header_str(resp.headers(), "x-error-code").map(str::to_string);
             let body = resp.text().await.unwrap_or_default();
             return Err(Error::Hub {
                 message: format!("live-follow: {status} {body}"),
                 status: Some(status),
                 retry_after,
+                code,
             });
         }
         // A 200 that isn't an event stream (a proxy or intermediate Hub
@@ -1003,15 +1007,35 @@ impl HubApiClient {
     }
 
     /// Fetch metadata for a single file via HEAD on the resolve endpoint.
-    /// Returns `None` if 404 (file does not exist remotely).
+    /// Returns `None` only when the Hub says that the file does not exist; a
+    /// 404 about the repository (deleted, access lost) is an error.
     pub async fn head_file(&self, path: &str) -> Result<Option<HeadFileInfo>> {
-        let url = self.resolve_url(path);
-        let resp = send_with_retry(|| self.auth(self.head_client.head(&url)), "head_file", true).await;
-        let resp = match resp {
-            Ok(r) => r,
-            Err(Error::Hub { status: Some(404), .. }) => return Ok(None),
-            Err(err) => return Err(err),
+        let head = async |url: &str| match send_with_retry(|| self.auth(self.head_client.head(url)), "head_file", true)
+            .await
+        {
+            Err(err) if err.is_entry_not_found() => Ok(None),
+            result => result.map(Some),
         };
+        let Some(mut resp) = head(&self.resolve_url(path)).await? else {
+            return Ok(None);
+        };
+        // A bucket file always comes with its size. A redirect without one is
+        // about the bucket: renamed (follow it, as listings and saves do), or
+        // out of reach (e.g. sent to a sign-in page).
+        let is_elsewhere =
+            |resp: &reqwest::Response| resp.status().is_redirection() && !resp.headers().contains_key("x-linked-size");
+        if !self.is_repo() && is_elsewhere(&resp) {
+            let location = header_str(resp.headers(), "location").unwrap_or_default().to_string();
+            if location.starts_with("/buckets/") {
+                match head(&format!("{}{location}", self.endpoint)).await? {
+                    Some(moved) => resp = moved,
+                    None => return Ok(None),
+                }
+            }
+            if is_elsewhere(&resp) {
+                return Err(Error::hub(format!("head_file: bucket redirected to {location}")));
+            }
+        }
 
         let redirected = resp.status().is_redirection();
         let headers = resp.headers();
@@ -1983,6 +2007,11 @@ mod tests {
 
         let mut client = make_test_client("", None);
         client.endpoint = format!("http://{addr}");
+        client.source = SourceKind::Repo {
+            repo_id: "user/model".to_string(),
+            repo_type: RepoType::Model,
+            revision: "main".to_string(),
+        };
         client.head_file("file.txt").await.unwrap().unwrap()
     }
 

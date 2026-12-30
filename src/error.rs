@@ -9,6 +9,10 @@ pub enum Error {
         /// on a rate-limited/unavailable response, so outer retry loops honor
         /// the Hub's hint.
         retry_after: Option<std::time::Duration>,
+        /// `X-Error-Code` header: what the Hub refused (e.g. `EntryNotFound`,
+        /// `RepoNotFound`). The status alone cannot tell a missing file from
+        /// a repository that is gone or no longer accessible.
+        code: Option<String>,
     },
     Xet(String),
     Io(std::io::Error),
@@ -16,12 +20,16 @@ pub enum Error {
     Http(reqwest::Error),
 }
 
+/// `X-Error-Code` of a path missing from an existing repository.
+pub const ENTRY_NOT_FOUND: &str = "EntryNotFound";
+
 impl Error {
     pub fn hub(msg: impl Into<String>) -> Self {
         Self::Hub {
             message: msg.into(),
             status: None,
             retry_after: None,
+            code: None,
         }
     }
 
@@ -30,6 +38,7 @@ impl Error {
             message: msg.into(),
             status: Some(status),
             retry_after: None,
+            code: None,
         }
     }
 
@@ -47,6 +56,13 @@ impl Error {
             Self::Hub { status, .. } => *status,
             _ => None,
         }
+    }
+
+    /// Whether the Hub said that this path does not exist in a repository we
+    /// can read. No other failure proves an absence: a 404 also answers for a
+    /// repository that was deleted or that we lost access to.
+    pub fn is_entry_not_found(&self) -> bool {
+        matches!(self, Self::Hub { status: Some(404), code: Some(code), .. } if code == ENTRY_NOT_FOUND)
     }
 
     /// Errno to surface to FUSE clients. Maps known Hub/CAS HTTP statuses to a
@@ -174,10 +190,26 @@ mod tests {
             message: "x".into(),
             status: Some(429),
             retry_after: Some(delay),
+            code: None,
         };
         assert_eq!(hinted.retry_after(), Some(delay));
         assert_eq!(Error::hub_status(429, "x").retry_after(), None);
         assert_eq!(Error::Xet("x".into()).retry_after(), None);
+    }
+
+    #[test]
+    fn only_a_404_about_the_entry_proves_an_absence() {
+        let refused = |status, code: Option<&str>| Error::Hub {
+            message: "x".into(),
+            status: Some(status),
+            retry_after: None,
+            code: code.map(str::to_string),
+        };
+        assert!(refused(404, Some("EntryNotFound")).is_entry_not_found());
+        assert!(!refused(404, Some("RepoNotFound")).is_entry_not_found());
+        assert!(!refused(404, Some("RevisionNotFound")).is_entry_not_found());
+        assert!(!refused(404, None).is_entry_not_found());
+        assert!(!refused(403, Some("EntryNotFound")).is_entry_not_found());
     }
 
     #[test]
