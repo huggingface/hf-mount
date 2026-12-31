@@ -78,19 +78,8 @@ fn run_repo_overlay_tests(mount_point: &str) -> TestResult {
 }
 
 #[test]
+#[cfg_attr(not(feature = "nfs"), ignore)]
 fn test_repo_overlay_local_persistence() {
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("hf-mount-nfs");
-    if !binary.exists() {
-        eprintln!("Skipping: hf-mount-nfs binary not found");
-        return;
-    }
-
     let pid = std::process::id();
     let mount_point = format!("/tmp/hf-mount-repo-overlay-nfs-{}", pid);
     let cache_dir = format!("/tmp/hf-mount-repo-overlay-nfs-cache-{}", pid);
