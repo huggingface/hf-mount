@@ -320,6 +320,7 @@ async fn flush_loop(
                 &*hub_client,
                 &inodes,
                 &flush_errors,
+                &pending_deletes,
             )
             .await;
             signals.extend(moved.into_iter().map(FlushSignal::Dirty));
@@ -430,6 +431,7 @@ async fn flush_batch(
     hub_client: &dyn HubOps,
     inodes: &RwLock<InodeTable>,
     flush_errors: &Mutex<HashMap<u64, String>>,
+    pending_deletes: &Mutex<Vec<String>>,
 ) -> Vec<u64> {
     let staging_dir = staging.dir().expect("flush_batch requires staging directory");
     // Walk backwards so the last request per ino wins, then reverse in-place.
@@ -608,6 +610,17 @@ async fn flush_batch(
     {
         let mut inode_table = inodes.write().expect("inodes poisoned");
         for (item, hash, size) in &to_commit {
+            // Unlinked during the commit. The unlink saw no remote file at this
+            // path, so delete it here, unless another file took the path.
+            if inode_table.get(item.ino).is_none_or(|entry| entry.nlink == 0) {
+                if inode_table.get_by_path(&item.full_path).is_none() && !inode_table.in_rename(&item.full_path) {
+                    let mut queue = pending_deletes.lock().expect("pending_deletes poisoned");
+                    if !queue.contains(&item.full_path) {
+                        queue.push(item.full_path.clone());
+                    }
+                }
+                continue;
+            }
             let renaming = inode_table.in_rename(&item.full_path);
             let Some(entry) = inode_table.get_mut(item.ino) else {
                 continue;
@@ -622,6 +635,7 @@ async fn flush_batch(
             entry.apply_commit(hash, *size, item.dirty_generation);
         }
     }
+    flush_pending_deletes(pending_deletes, hub_client).await;
 
     let gc_count = staging.gc(inodes).await;
 

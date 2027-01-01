@@ -5105,6 +5105,50 @@ fn rename_during_commit_moves_file_on_hub() {
     }
 }
 
+/// #283: a new file that is unlinked while its first commit is in flight is
+/// removed from the Hub again, also when it was renamed before.
+#[test]
+fn unlink_during_first_commit_removes_file_from_hub() {
+    for (rename, keep_open) in [(false, false), (true, false), (true, true)] {
+        let hub = MockHub::new();
+        let xet = MockXet::new();
+        let (rt, vfs) = vfs_advanced(&hub, &xet);
+
+        rt.block_on(async {
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            hub.set_batch_barrier(barrier.clone());
+            let (attr, fh) = vfs.create(ROOT_INODE, "tmp", 0o644, 0, 0, None).await.unwrap();
+            write_blocking(&vfs, attr.ino, fh, 0, b"payload").await.unwrap();
+            vfs.release(fh).await.unwrap();
+            // Let the flush reach `batch_operations`, where the barrier holds it.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+            let handle = if keep_open {
+                Some(vfs.open(attr.ino, false, false, None).await.unwrap())
+            } else {
+                None
+            };
+            let name = if rename {
+                vfs.rename(ROOT_INODE, "tmp", ROOT_INODE, "final", false).await.unwrap();
+                "final"
+            } else {
+                "tmp"
+            };
+            vfs.unlink(ROOT_INODE, name).await.unwrap();
+            pass_batch(&barrier).await; // the first commit
+            pass_batch(&barrier).await; // the delete
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+            assert!(bucket_after(&hub.take_batch_log()).is_empty());
+            if let Some(fh) = handle {
+                vfs.release(fh).await.unwrap();
+            }
+        });
+
+        vfs.shutdown();
+    }
+}
+
 /// #283: a directory rename first moves its clean files on the Hub. A dirty
 /// file whose upload ends in the meantime is committed after the local move.
 #[test]
