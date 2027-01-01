@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::hub_api::{BatchOp, HubOps};
 use crate::xet::XetOps;
 
-use super::inode::InodeTable;
+use super::inode::{InodeKind, InodeTable};
 use super::staging::StagingCoordinator;
 
 enum FlushSignal {
@@ -271,15 +271,17 @@ async fn flush_loop(
     max_batch_window: Duration,
     pending_deletes: Arc<Mutex<Vec<String>>>,
 ) {
+    // Inodes the last batch could not settle because a rename moved them.
+    let mut signals: Vec<FlushSignal> = Vec::new();
     loop {
-        // Wait for the first signal
-        let first = match rx.recv().await {
-            Some(FlushSignal::Tick) => continue, // nothing was dirty
-            Some(sig) => sig,
-            None => return, // channel closed, exit
-        };
-
-        let mut signals = vec![first];
+        if signals.is_empty() {
+            // Wait for the first signal
+            match rx.recv().await {
+                Some(FlushSignal::Tick) => continue, // nothing was dirty
+                Some(sig) => signals.push(sig),
+                None => return, // channel closed, exit
+            }
+        }
 
         // Debounce: keep collecting for debounce duration after each new item,
         // but cap total wait at max_batch_window to avoid unbounded delay.
@@ -301,7 +303,7 @@ async fn flush_loop(
         flush_pending_deletes(&pending_deletes, &*hub_client).await;
 
         // Extract dirty inode IDs (WakeDeletes signals carry no inode).
-        let dirty_inos: Vec<u64> = signals
+        let dirty_inos: Vec<u64> = std::mem::take(&mut signals)
             .into_iter()
             .filter_map(|sig| match sig {
                 FlushSignal::Dirty(ino) => Some(ino),
@@ -311,15 +313,17 @@ async fn flush_loop(
 
         if !dirty_inos.is_empty() {
             info!("Flushing batch of {} dirty file(s)", dirty_inos.len());
-            flush_batch(
+            let moved = flush_batch(
                 dirty_inos,
                 &*xet_sessions,
                 &staging,
                 &*hub_client,
                 &inodes,
                 &flush_errors,
+                &pending_deletes,
             )
             .await;
+            signals.extend(moved.into_iter().map(FlushSignal::Dirty));
         }
     }
 }
@@ -414,6 +418,11 @@ async fn upload_chunks(xet: &dyn XetOps, items: &[FlushItem]) -> Result<Vec<XetF
     Ok(results)
 }
 
+/// Upload and commit the dirty inodes in `pending`.
+///
+/// Renames don't wait for a flush, so a file can move while it is uploaded or
+/// committed. Returns the inodes that must be flushed again for that reason:
+/// they are still dirty.
 #[allow(clippy::too_many_arguments)]
 async fn flush_batch(
     pending: Vec<u64>,
@@ -422,7 +431,8 @@ async fn flush_batch(
     hub_client: &dyn HubOps,
     inodes: &RwLock<InodeTable>,
     flush_errors: &Mutex<HashMap<u64, String>>,
-) {
+    pending_deletes: &Mutex<Vec<String>>,
+) -> Vec<u64> {
     let staging_dir = staging.dir().expect("flush_batch requires staging directory");
     // Walk backwards so the last request per ino wins, then reverse in-place.
     let mut seen = HashSet::new();
@@ -489,7 +499,7 @@ async fn flush_batch(
         drop(_staging_guards);
         // Still reclaim if other clean staging files pushed us over budget.
         staging.gc(inodes).await;
-        return;
+        return Vec::new();
     }
 
     let upload_results = match upload_chunks(xet_sessions, &to_flush).await {
@@ -501,7 +511,7 @@ async fn flush_batch(
             for item in &to_flush {
                 errs.insert(item.ino, msg.clone());
             }
-            return;
+            return Vec::new();
         }
     };
 
@@ -509,107 +519,133 @@ async fn flush_batch(
     // gc() calls below (which acquire the same per-inode locks) can proceed.
     drop(_staging_guards);
 
-    if upload_results.is_empty() {
-        return;
-    }
-
+    let mut flush_again = Vec::new();
+    let mut to_commit = Vec::with_capacity(to_flush.len());
+    let mut unchanged_count = 0;
     // Hub API requires all adds before all deletes.
     let mut ops = Vec::new();
-    let mut delete_ops = Vec::new();
-    let mut unchanged = vec![false; to_flush.len()];
-
-    for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
-        if item.pending_deletes.is_empty() && item.prev_xet_hash.as_deref() == Some(file_info.hash()) {
-            debug!(
-                "flush_batch: unchanged ino={} path={} (hash {})",
-                item.ino,
-                item.full_path,
-                file_info.hash()
-            );
-            unchanged[i] = true;
-            continue;
-        }
-        info!(
-            "Uploaded file ino={} path={} xet_hash={} size={}",
-            item.ino,
-            item.full_path,
-            file_info.hash(),
-            file_info.file_size().expect("upload returned XetFileInfo without size")
-        );
-        ops.push(BatchOp::add_file(
-            item.full_path.clone(),
-            file_info.hash().to_string(),
-            item.mtime,
-            item.mode,
-        ));
-        for old_path in &item.pending_deletes {
-            delete_ops.push(BatchOp::DeleteFile { path: old_path.clone() });
-        }
-    }
-
-    // Clear dirty on unchanged files without waiting for the Hub round-trip.
     {
         let mut inode_table = inodes.write().expect("inodes poisoned");
-        for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
-            if unchanged[i]
-                && let Some(entry) = inode_table.get_mut(item.ino)
-            {
-                entry.apply_commit(
-                    file_info.hash(),
-                    file_info.file_size().expect("upload returned XetFileInfo without size"),
-                    item.dirty_generation,
+        for (mut item, file_info) in to_flush.into_iter().zip(upload_results) {
+            // The file may have been renamed or unlinked during the upload.
+            match inode_table.get(item.ino) {
+                Some(entry) if entry.nlink > 0 => {
+                    item.full_path = entry.full_path.to_string();
+                    item.pending_deletes = entry.pending_deletes.clone();
+                }
+                _ => {
+                    debug!("flush: ino={} unlinked during upload, skipping", item.ino);
+                    continue;
+                }
+            }
+            // The rename took this file for dirty: it neither moves it on the
+            // Hub nor expects it there. Commit once the new path is known.
+            if inode_table.in_rename(&item.full_path) {
+                debug!("flush: ino={} path={} is being renamed", item.ino, item.full_path);
+                flush_again.push(item.ino);
+                continue;
+            }
+            let size = file_info.file_size().expect("upload returned XetFileInfo without size");
+            if item.pending_deletes.is_empty() && item.prev_xet_hash.as_deref() == Some(file_info.hash()) {
+                debug!(
+                    "flush_batch: unchanged ino={} path={} (hash {})",
+                    item.ino,
+                    item.full_path,
+                    file_info.hash()
                 );
+                // Clear dirty without waiting for the Hub round-trip.
+                if let Some(entry) = inode_table.get_mut(item.ino) {
+                    entry.apply_commit(file_info.hash(), size, item.dirty_generation);
+                }
+                unchanged_count += 1;
+                continue;
+            }
+            info!(
+                "Uploaded file ino={} path={} xet_hash={} size={}",
+                item.ino,
+                item.full_path,
+                file_info.hash(),
+                size
+            );
+            ops.push(BatchOp::add_file(
+                item.full_path.clone(),
+                file_info.hash().to_string(),
+                item.mtime,
+                item.mode,
+            ));
+            to_commit.push((item, file_info.hash().to_string(), size));
+        }
+
+        let mut deleted = HashSet::new();
+        for old_path in to_commit.iter().flat_map(|(item, ..)| &item.pending_deletes) {
+            // Another file may have taken the old path since the rename.
+            let reused = inode_table
+                .get_by_path(old_path)
+                .is_some_and(|entry| entry.kind == InodeKind::File);
+            if !reused && deleted.insert(old_path) {
+                ops.push(BatchOp::DeleteFile { path: old_path.clone() });
             }
         }
     }
 
-    ops.append(&mut delete_ops);
-
     if ops.is_empty() {
         let gc_count = staging.gc(inodes).await;
         info!(
-            "Batch flush: all {} file(s) unchanged, no Hub commit needed, {} staging file(s) reclaimed",
-            to_flush.len(),
-            gc_count
+            "Batch flush: no Hub commit needed, {} file(s) unchanged, {} staging file(s) reclaimed",
+            unchanged_count, gc_count
         );
-        return;
+        return flush_again;
     }
 
     if let Err(e) = hub_client.batch_operations(&ops).await {
         error!("Batch commit failed: {}", e);
         let msg = format!("commit failed: {e}");
         let mut errs = flush_errors.lock().expect("flush_errors poisoned");
-        for (i, item) in to_flush.iter().enumerate() {
-            if !unchanged[i] {
-                errs.insert(item.ino, msg.clone());
-            }
+        for (item, ..) in &to_commit {
+            errs.insert(item.ino, msg.clone());
         }
-        return;
+        return flush_again;
     }
 
     {
         let mut inode_table = inodes.write().expect("inodes poisoned");
-        for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
-            if !unchanged[i]
-                && let Some(entry) = inode_table.get_mut(item.ino)
-            {
-                entry.apply_commit(
-                    file_info.hash(),
-                    file_info.file_size().expect("upload returned XetFileInfo without size"),
-                    item.dirty_generation,
-                );
+        for (item, hash, size) in &to_commit {
+            // Unlinked during the commit. The unlink saw no remote file at this
+            // path, so delete it here, unless another file took the path.
+            if inode_table.get(item.ino).is_none_or(|entry| entry.nlink == 0) {
+                if inode_table.get_by_path(&item.full_path).is_none() && !inode_table.in_rename(&item.full_path) {
+                    let mut queue = pending_deletes.lock().expect("pending_deletes poisoned");
+                    if !queue.contains(&item.full_path) {
+                        queue.push(item.full_path.clone());
+                    }
+                }
+                continue;
             }
+            let renaming = inode_table.in_rename(&item.full_path);
+            let Some(entry) = inode_table.get_mut(item.ino) else {
+                continue;
+            };
+            if renaming || *entry.full_path != *item.full_path {
+                // Renamed during the commit: the Hub has the file at its old
+                // path. Keep it dirty so the next flush moves it.
+                entry.set_dirty();
+                entry.pending_deletes.push(item.full_path.clone());
+                flush_again.push(item.ino);
+            }
+            entry.apply_commit(hash, *size, item.dirty_generation);
         }
     }
+    flush_pending_deletes(pending_deletes, hub_client).await;
 
     let gc_count = staging.gc(inodes).await;
 
-    let changed_count = unchanged.iter().filter(|u| !**u).count();
-    let unchanged_count = unchanged.len() - changed_count;
     info!(
         "Batch flush completed: {} file(s) committed, {} unchanged, {} staging file(s) reclaimed",
-        changed_count, unchanged_count, gc_count
+        to_commit.len(),
+        unchanged_count,
+        gc_count
     );
+    flush_again
 }
 
 #[tokio::test]
